@@ -1,0 +1,113 @@
+{
+  "city": "Lisbon",
+  "timezone": "Europe/Lisbon",
+  "days": {
+    "2026-12-10": ["09:00", "19:00"],
+    "2026-12-11": ["09:00", "19:00"]
+  },
+  "origin_id": "hotel",
+  "clock": {"day": "2026-12-10", "time": "11:15"},
+  "sample": {
+    "wishlist": [
+      "Jerónimos Monastery",
+      "Castelo de São Jorge",
+      "Miradouro de Santa Luzia",
+      "Time Out Market",
+      "Museu Nacional do Azulejo",
+      "Old Ribeira Arcade",
+      "Atlantis Sky Tram"
+    ],
+    "must_do": "Castelo de São Jorge",
+    "delay": "Running 30 minutes late"
+  },
+  "places": [
+    {
+      "id": "jeronimos",
+      "name": "Jerónimos Monastery",
+      "area": "Belém",
+      "duration": 60,
+      "aliases": ["Mosteiro dos Jerónimos", "Jeronimos"],
+      "hours": {
+        "2026-12-10": [["09:00", "13:00"]],
+        "2026-12-11": [["09:00", "17:00"]]
+      }
+    },
+    {
+      "id": "castle",
+      "name": "Castelo de São Jorge",
+      "area": "Castelo",
+      "duration": 75,
+      "aliases": ["São Jorge Castle", "St George's Castle", "the castle"],
+      "outdoor": true,
+      "hours": {
+        "2026-12-10": [["11:50", "18:00"]],
+        "2026-12-11": [["09:00", "18:00"]]
+      }
+    },
+    {
+      "id": "santa-luzia",
+      "name": "Miradouro de Santa Luzia",
+      "area": "Alfama",
+      "duration": 30,
+      "aliases": ["Santa Luzia", "Santa Luzia viewpoint", "viewpoint", "miradouro"],
+      "outdoor": true,
+      "hours": {
+        "2026-12-10": [["09:00", "18:00"]],
+        "2026-12-11": [["09:00", "18:00"]]
+      }
+    },
+    {
+      "id": "market",
+      "name": "Time Out Market",
+      "area": "Cais do Sodré",
+      "duration": 60,
+      "aliases": ["Mercado da Ribeira", "Time Out"],
+      "pinned": true,
+      "hours": {"2026-12-10": [["15:20", "16:20"]]}
+    },
+    {
+      "id": "tile-museum",
+      "name": "Museu Nacional do Azulejo",
+      "area": "Madre de Deus",
+      "duration": 75,
+      "aliases": ["National Tile Museum", "Tile Museum", "Museu do Azulejo"],
+      "hours": {"2026-12-11": [["10:00", "17:30"]]}
+    },
+    {
+      "id": "senhora",
+      "name": "Miradouro da Senhora do Monte",
+      "area": "Graça",
+      "duration": 25,
+      "aliases": ["Senhora do Monte", "Senhora do Monte viewpoint", "viewpoint", "miradouro"],
+      "outdoor": true,
+      "hours": {
+        "2026-12-10": [["13:00", "18:00"]],
+        "2026-12-11": [["09:00", "18:00"]]
+      }
+    },
+    {
+      "id": "old-ribeira",
+      "name": "Old Ribeira Arcade",
+      "area": "Ribeira",
+      "duration": 45,
+      "permanently_closed": true,
+      "hours": {}
+    }
+  ],
+  "travel": {
+    "ids": ["hotel", "jeronimos", "castle", "santa-luzia", "market", "tile-museum", "senhora"],
+    "minutes": [
+      [0, 22, 18, 16, 12, 19, 20],
+      [22, 0, 24, 26, 18, 31, 29],
+      [18, 24, 0, 5, 13, 17, 12],
+      [16, 26, 5, 0, 11, 15, 10],
+      [12, 18, 13, 11, 0, 23, 15],
+      [19, 31, 17, 15, 23, 0, 12],
+      [20, 29, 12, 10, 15, 12, 0]
+    ]
+  },
+  "rain": {
+    "2026-12-10": [["16:00", "17:00"]],
+    "2026-12-11": [["09:00", "11:00"]]
+  }
+}

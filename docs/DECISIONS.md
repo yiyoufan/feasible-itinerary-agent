@@ -2,6 +2,13 @@
 
 Dated entries for rule and scope changes. Newest first. Add an entry in the same PR as the change.
 
+## 2026-12-04: First local demo
+
+- The first website uses a two-day Lisbon fixture and a deterministic scheduler. Plan and delay repair both pass through the independent verifier.
+- The server stores a verified draft before applying an initial itinerary or a repair. Approval identifies the pending draft in the current session.
+- The demo uses a fixed Lisbon clock and supports the first repair level, a delay that preserves today's stop order. The CLI smoke run uses the same pipeline as the web app.
+- The default parser runs offline. GPT-6 Luna can be wired in through the Parley adapter when the transport and model ID are available.
+
 ## 2026-12-04: Workflow adopted
 
 - Build order: external dependencies (Google billing, routing) checked first, then contracts, verifier, solver, repair, live data, agent, UI, evals.

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#112728">
+    <meta name="description" content="Build, verify, and repair an itinerary with offline Lisbon demo data.">
+    <title>Feasible Itinerary Agent</title>
+    <link rel="stylesheet" href="/style.css">
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <header class="masthead">
+      <div class="shell masthead-inner">
+        <div class="brand"><span class="brand-mark" aria-hidden="true"></span>Feasible Itinerary Agent</div>
+        <span class="mode">Offline demo</span>
+      </div>
+    </header>
+
+    <main class="shell">
+      <div class="intro">
+        <div>
+          <h1 id="title">Plan a Lisbon itinerary</h1>
+          <p>Build a verified timetable from your wishlist. Adjust it when the day changes.</p>
+        </div>
+        <div class="trip-meta" id="trip-meta" hidden>
+          <strong id="trip-dates"></strong>
+          <span id="trip-timezone"></span>
+        </div>
+      </div>
+
+      <noscript><p>Enable JavaScript to run the itinerary demo.</p></noscript>
+
+      <div class="workspace">
+        <div class="controls">
+          <section class="card" aria-labelledby="wishlist-heading">
+            <div class="card-heading">
+              <h2 id="wishlist-heading">Wishlist</h2>
+              <button id="load-sample" class="button button-secondary" type="button" disabled>Load sample</button>
+            </div>
+            <form id="plan-form">
+              <div class="field">
+                <label for="wishlist">Place names or full Google Maps links</label>
+                <p class="hint" id="wishlist-hint">One place per line, up to 20.</p>
+                <textarea id="wishlist" name="wishlist" rows="7" maxlength="4000" aria-describedby="wishlist-hint" spellcheck="false" required></textarea>
+              </div>
+              <div class="field">
+                <label for="must-do">Must-do stops <span class="optional">(optional)</span></label>
+                <input id="must-do" name="must_do" type="text" maxlength="500" placeholder="Separate place names with commas" autocomplete="off">
+              </div>
+              <button class="button button-primary" id="build-plan" type="submit" disabled>Build itinerary</button>
+            </form>
+          </section>
+
+          <section class="card" id="repair-panel" aria-labelledby="repair-heading" hidden>
+            <div class="card-heading"><h2 id="repair-heading">Repair today</h2></div>
+            <p class="hint repair-clock" id="demo-clock"></p>
+            <form id="repair-form">
+              <div class="field">
+                <label for="delay">How late are you running?</label>
+                <input id="delay" name="delay" type="text" maxlength="200" placeholder="Running 30 minutes late" autocomplete="off" required>
+              </div>
+              <button class="button button-primary" id="preview-repair" type="submit">Preview repair</button>
+            </form>
+          </section>
+        </div>
+
+        <section class="card itinerary" aria-labelledby="itinerary-heading">
+          <div class="card-heading">
+            <h2 id="itinerary-heading">Itinerary</h2>
+            <span class="status" id="itinerary-status" aria-live="polite"></span>
+          </div>
+          <div id="feedback" class="feedback" aria-live="polite" tabindex="-1" hidden></div>
+          <div id="itinerary-content">
+            <p class="hint">Loading the Lisbon demo…</p>
+          </div>
+        </section>
+      </div>
+
+      <footer>Illustrative hours, travel times, and weather for the Lisbon demo.</footer>
+    </main>
+  </body>
+</html>
