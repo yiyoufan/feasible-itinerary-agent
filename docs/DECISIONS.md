@@ -2,6 +2,16 @@
 
 Dated entries for rule and scope changes. Newest first. Add an entry in the same PR as the change.
 
+## 2026-12-04: Parley Chat Completions client
+
+- The local server can opt into Parley's documented Chat Completions format with `--parser parley`. That mode reads `.env` or process environment settings and uses the configured API model ID.
+
+## 2026-12-04: Parley prompt and tool contracts
+
+- The Plan and Repair forms select separate versioned prompts. Model replies must quote the source text for wishlist entries and delays. Python checks the quotes before calling the itinerary tools.
+- A mixed delay and other repair request can produce a session-scoped delay-only confirmation. Confirming it creates a verified draft that requires its own approval.
+- The website accepts an injected Parley parser for connected runs. The standard launch uses the fixture parser.
+
 ## 2026-12-04: First local demo
 
 - The first website uses a two-day Lisbon fixture and a deterministic scheduler. Plan and delay repair both pass through the independent verifier.

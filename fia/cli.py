@@ -1,6 +1,6 @@
 import argparse
 
-from fia.actions import TripSession
+from fia.actions import Draft, TripSession
 from fia.data import load_lisbon
 from fia.pipeline import ItineraryPipeline
 
@@ -17,7 +17,7 @@ def smoke() -> None:
     print(f"Plan verified and approved: {len(original.plan.stops)} stops over two days.")
 
     draft = session.propose_repair(data.sample_delay)
-    if draft is None or session.approved != original:
+    if not isinstance(draft, Draft) or session.approved != original:
         raise SystemExit("Smoke failed: expected a repair draft with the original trip still active.")
     final = session.approve(draft.id)
     if session.draft is not None or session.approved != final or session.approved == original:

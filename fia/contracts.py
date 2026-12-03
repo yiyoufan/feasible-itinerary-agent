@@ -56,6 +56,10 @@ class DemoClock:
 class DelayEvent:
     minutes: int
 
+    def __post_init__(self) -> None:
+        if type(self.minutes) is not int or not 0 < self.minutes <= 24 * 60:
+            raise RequestError("Enter a delay between 1 minute and 24 hours.")
+
 
 @dataclass(frozen=True)
 class RepairContext:
@@ -91,6 +95,7 @@ class VerifiedPlan:
     must_do_ids: frozenset[str]
     notices: tuple[Notice, ...] = ()
     changes: tuple[Change, ...] = ()
+    delay_minutes: int | None = None
 
 
 class RequestError(ValueError):
@@ -111,3 +116,9 @@ class ClarificationRequired(RequestError):
         super().__init__(f'Which place did you mean by "{entry}"?')
         self.entry = entry
         self.candidates = candidates
+
+
+class DelayConfirmationRequired(RequestError):
+    def __init__(self, event: DelayEvent) -> None:
+        super().__init__(f"Preview just the {event.minutes}-minute delay?")
+        self.event = event

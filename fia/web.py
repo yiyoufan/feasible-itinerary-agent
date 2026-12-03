@@ -8,9 +8,11 @@ from pathlib import Path
 from secrets import token_urlsafe
 from threading import Lock
 
-from fia.actions import ApprovalError, TripSession
+from fia.actions import ApprovalError, DelayConfirmation, TripSession
 from fia.contracts import ClarificationRequired, RequestError, VerifiedPlan, clock_time
 from fia.data import TripData, load_lisbon
+from fia.llm import TextParser
+from fia.llm.parley import ParleyParser, ParleySettings
 from fia.pipeline import ItineraryPipeline
 
 
@@ -48,6 +50,7 @@ def _itinerary_payload(itinerary: VerifiedPlan, data: TripData) -> dict:
             for stop in itinerary.plan.stops
         ],
         "notices": [asdict(notice) for notice in itinerary.notices],
+        "delay_minutes": itinerary.delay_minutes,
         "changes": [
             {
                 "name": data.places[change.before.place_id].name,
@@ -64,6 +67,7 @@ def _state(session: TripSession) -> dict:
     data = session.pipeline.data
     draft = session.draft
     return {
+        "parser_mode": "parley" if isinstance(session.pipeline.parser, ParleyParser) else "offline",
         "fixture": {
             "city": data.city,
             "timezone": data.timezone,
@@ -85,8 +89,8 @@ class WebSession:
 
 
 class DemoServer(ThreadingHTTPServer):
-    def __init__(self, port: int, data: TripData | None = None) -> None:
-        self.pipeline = ItineraryPipeline(data if data is not None else load_lisbon())
+    def __init__(self, port: int, data: TripData | None = None, *, parser: TextParser | None = None) -> None:
+        self.pipeline = ItineraryPipeline(data if data is not None else load_lisbon(), parser=parser)
         self.sessions: dict[str, WebSession] = {}
         self.sessions_lock = Lock()
         super().__init__(("127.0.0.1", port), DemoHandler)
@@ -187,7 +191,17 @@ class DemoHandler(BaseHTTPRequestHandler):
                 trip.propose_plan(_text(payload, "wishlist"), _text(payload, "must_do", ""), confirmations)
                 return HTTPStatus.OK, {}
             if path == "/api/repair":
-                draft = trip.propose_repair(_text(payload, "message"))
+                if "confirmation_id" in payload:
+                    if "message" in payload:
+                        raise RequestError("Choose one repair action at a time.")
+                    draft = trip.confirm_delay_only(_text(payload, "confirmation_id"))
+                else:
+                    draft = trip.propose_repair(_text(payload, "message"))
+                if isinstance(draft, DelayConfirmation):
+                    return HTTPStatus.OK, {
+                        "message": f"Preview just the {draft.event.minutes}-minute delay?",
+                        "delay_confirmation": {"id": draft.id, "minutes": draft.event.minutes},
+                    }
                 return HTTPStatus.OK, {} if draft else {"message": "The approved timetable still fits this delay."}
 
             proposal = trip.approve(_text(payload, "draft_id"))
@@ -225,10 +239,19 @@ class DemoHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Serve the offline Lisbon itinerary demo.")
-    parser.add_argument("--port", type=int, default=8000, help="Local HTTP port (default: 8000)")
-    args = parser.parse_args()
-    with DemoServer(args.port) as server:
+    options = argparse.ArgumentParser(description="Serve the local Lisbon itinerary demo.")
+    options.add_argument("--port", type=int, default=8000, help="Local HTTP port (default: 8000)")
+    options.add_argument("--parser", choices=("fixture", "parley"), default="fixture", help="Input parser (default: fixture)")
+    args = options.parse_args()
+    parser = None
+    if args.parser == "parley":
+        try:
+            settings = ParleySettings.from_environment(FRONTEND.parent / ".env")
+        except ValueError as error:
+            options.error(str(error))
+        parser = ParleyParser(settings)
+
+    with DemoServer(args.port, parser=parser) as server:
         print(f"Open http://127.0.0.1:{server.server_port} in your browser.", flush=True)
         try:
             server.serve_forever()

@@ -2,6 +2,7 @@ import re
 from typing import Protocol
 
 from fia.contracts import DelayEvent, RequestError
+from fia.llm.duration import duration_minutes
 
 
 class TextParser(Protocol):
@@ -13,8 +14,7 @@ class TextParser(Protocol):
 _BULLET = re.compile(r"^\s*(?:[-*•]\s+|[0-9]+[.)]\s+)")
 _DELAY = re.compile(
     r"(?:(?:(?:we're|we are|i'm|i am)\s+)?(?:running|delayed by)\s+)?"
-    r"(?:(?P<hours>[0-9]{1,2})\s*(?:hours?|hrs?|h)\s*(?:and\s+)?)?"
-    r"(?:(?P<minutes>[0-9]{1,3})\s*(?:minutes?|mins?|m))?"
+    r"(?P<duration>.+?)"
     r"(?:\s+(?:late|behind))?[.!]?",
     re.IGNORECASE,
 )
@@ -29,7 +29,7 @@ class FixtureParser:
 
     def delay_event(self, text: str) -> DelayEvent:
         match = _DELAY.fullmatch(text.strip().replace("’", "'"))
-        if match is None or not any(match.groupdict().values()):
+        minutes = duration_minutes(match["duration"]) if match else None
+        if minutes is None:
             raise RequestError('Enter a delay such as "Running 30 minutes late".')
-        minutes = 60 * int(match["hours"] or 0) + int(match["minutes"] or 0)
         return DelayEvent(minutes)

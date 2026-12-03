@@ -84,7 +84,15 @@ function showFeedback(result, isError = false) {
     }
     feedback.append(choices);
   }
-  if (isError || result.clarification) feedback.focus();
+  if (result.delay_confirmation) {
+    const {id} = result.delay_confirmation;
+    const choices = element("div", "matches");
+    choices.append(actionButton("Preview delay only", "button-primary", () => {
+      send("/api/repair", {confirmation_id: id});
+    }));
+    feedback.append(choices);
+  }
+  if (isError || result.clarification || result.delay_confirmation) feedback.focus();
 }
 
 function timeRange(start, end) {
@@ -120,7 +128,7 @@ function renderDay(day, index, stops, placeholder) {
   return card;
 }
 
-function renderChanges(changes) {
+function renderChanges({changes, delay_minutes: minutes}) {
   const section = element("section", "changes");
   const list = element("ul");
   for (const change of changes) {
@@ -130,18 +138,27 @@ function renderChanges(changes) {
     item.append(element("strong", "", change.name), times);
     list.append(item);
   }
-  section.append(element("h3", "", "Proposed changes"), list);
+  section.append(element("h3", "", "Proposed changes"));
+  if (Number.isInteger(minutes)) {
+    const unit = minutes === 1 ? "minute" : "minutes";
+    section.append(element("p", "hint", `Interpreted delay · ${minutes} ${unit}`));
+  }
+  section.append(list);
   return section;
 }
 
 function render() {
-  const {fixture, approved, draft} = state;
+  const {fixture, approved, draft, parser_mode: parserMode} = state;
   const repair = Boolean(draft?.itinerary.changes.length);
   const displayed = repair ? approved : (draft?.itinerary ?? approved);
   const title = draft ? (repair ? "Repair preview" : "Verified draft") : (approved ? "Approved" : "");
 
   document.title = `Feasible Itinerary Agent · ${fixture.city}`;
   byId("title").textContent = `Plan a ${fixture.city} itinerary`;
+  byId("parser-mode").textContent = parserMode === "parley" ? "Parley parser" : "Offline demo";
+  byId("wishlist-hint").textContent = parserMode === "parley"
+    ? "Paste notes, place names, or links. Up to 20 places."
+    : "One place per line, up to 20.";
   byId("trip-dates").textContent = shortDate.formatRange(dayDate(fixture.days[0]), dayDate(fixture.days.at(-1)));
   byId("trip-timezone").textContent = `${fixture.city} local time`;
   byId("trip-meta").hidden = false;
@@ -177,7 +194,7 @@ function render() {
   }
   if (repair) {
     itineraryContent.append(
-      renderChanges(draft.itinerary.changes),
+      renderChanges(draft.itinerary),
       element("h3", "current-heading", "Current approved timetable"),
     );
   }

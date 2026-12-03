@@ -26,6 +26,8 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000). The sample wishlist is pref
 
 The schedule uses illustrative opening hours, travel times, and rain windows in `fixtures/lisbon/trip.json`. The scheduler tries the earliest available slots, and a separate verifier checks each draft. This demo supports delaying the remaining visits in today's existing order. Browser sessions are kept in memory until the server stops. Run `py -m fia.web --port 8001` if port 8000 is occupied.
 
+The fixture includes **Old Alfama Square** as an alias for **Largo do Chafariz de Dentro** and uses the Carmo Archaeological Museum's published winter hours for the two demo dates. [Alfama square guide](https://www.crystalcruises.com/story/lisbon-port-guide) · [Carmo visitor information](https://www.museuarqueologicodocarmo.pt/info_en.html)
+
 ## Smoke run and tests
 
 ```powershell
@@ -33,8 +35,20 @@ py -m fia.cli smoke
 py -m unittest discover -s tests -v
 ```
 
-## Parley integration point
+## Run with Parley
 
-The demo defaults to `FixtureParser`. When Parley is ready, use the setting names in [.env.example](.env.example) and load them into the server environment. Set `PARLEY_MODEL` to the exact GPT-6 Luna model ID Parley provides. `ParleySettings` reads the settings from the process environment. Keep local values in a git-ignored `.env` if you use an environment loader.
+Fill in the repository's git-ignored `.env` using [.env.example](.env.example). Use the exact API model ID from the Parley portal for GPT-6 Luna.
 
-In [fia/llm/parley.py](fia/llm/parley.py), supply a transport that uses those settings, sends the system instructions and user JSON as separate inputs, and returns decoded JSON. Pass `ParleyParser(settings, transport)` as the `parser` argument to `ItineraryPipeline`. The scheduler, verifier, and approval flow use the same interfaces with either parser.
+```dotenv
+PARLEY_BASE_URL=https://parley.api.mit.edu/v1
+PARLEY_API_KEY=your_parley_api_key
+PARLEY_MODEL=your_exact_model_id
+```
+
+```powershell
+py -m fia.web --parser parley
+```
+
+The server loads `.env` in Parley mode, with process environment variables taking precedence. The [Parley client](fia/llm/parley.py) sends an OpenAI-compatible Chat Completions request with separate system and user messages. The `Parley parser` badge identifies this mode. Plain `py -m fia.web` uses the fixture parser.
+
+The versioned [prompts](fia/llm/prompts) extract verbatim wishlist entries or a delay with its source phrase. Python checks the response against the input before it calls the [itinerary tools](fia/tools.py). Try “We got held up at breakfast for half an hour” on the sample trip. The preview shows the interpreted 30-minute delay and the two verified changes. A mixed delay and weather or closure request asks you whether to preview the delay alone, then the resulting repair awaits its own approval.
