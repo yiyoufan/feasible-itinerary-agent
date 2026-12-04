@@ -182,3 +182,27 @@
   .stop-content { grid-column: 2; grid-row: 2; padding-top: .18rem; padding-bottom: .85rem; }
   .day-timeline li + li .stop-content { border-top: 0; }
 }
+
+.live-site .closure-preview {
+  gap: 1rem;
+  margin-bottom: 1.15rem;
+  border-color: #b4c8b7;
+}
+
+.closure-preview .live-card-header h3 { font-size: 1.3rem; }
+.closure-summary { color: var(--ink); }
+.closure-comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .85rem; }
+.closure-column { min-width: 0; padding: .85rem; background: #f6f7f0; border-radius: .7rem; }
+.closure-column h4 { margin: 0 0 .45rem; font-size: .9rem; color: var(--ink); }
+.closure-visits { list-style: none; margin: 0; padding: 0; }
+.closure-visits li { display: grid; grid-template-columns: 6rem minmax(0, 1fr); gap: .5rem; padding: .45rem .5rem; }
+.closure-visits .stop-time { padding: 0; }
+.closure-visit-name { font-size: .9rem; overflow-wrap: anywhere; }
+.closure-visit-name small { display: block; font-weight: 650; }
+.closure-highlight { background: #f7e8d1; border-radius: .45rem; }
+.closure-column + .closure-column .closure-highlight { background: #deeddc; }
+.closure-actions { display: flex; gap: .6rem; flex-wrap: wrap; }
+
+@media (max-width: 43rem) {
+  .closure-comparison { grid-template-columns: minmax(0, 1fr); }
+}

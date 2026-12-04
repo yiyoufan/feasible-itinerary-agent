@@ -158,7 +158,7 @@ function repairForm(trip) {
   inputLabel.htmlFor = "repair-input";
   const input = el("input");
   input.id = "repair-input";
-  input.placeholder = "Running 45 minutes late, or the museum is closed";
+  input.placeholder = "Guadalajara Regional Museum is closed today";
   input.required = true;
   input.maxLength = 200;
   inputField.append(inputLabel, input);
@@ -174,12 +174,58 @@ function repairForm(trip) {
   return panel;
 }
 
+function closurePreview(change, draft, approved) {
+  const panel = card("Closure repair preview", dateText(change.day));
+  panel.classList.add("closure-preview");
+  panel.id = "closure-preview";
+  panel.tabIndex = -1;
+  const summary = change.replacement
+    ? `${change.replacement} can take the place of ${change.name}. The two locations are ${change.distance_km} km apart in a straight line.`
+    : `No checked replacement fits the saved schedule. The proposed plan leaves the time for ${change.name} open.`;
+  panel.append(el("p", "closure-summary", summary));
+  if (change.route_estimated) panel.append(el("p", "hint", "Transfers for the replacement are based on rough estimates."));
+
+  const comparison = el("div", "closure-comparison");
+  for (const [label, trip, highlighted, modification] of [
+    ["Before · saved itinerary", approved, change.closed_id, "Reported closed"],
+    ["After · proposed itinerary", draft.trip, change.replacement_id, "Replacement"],
+  ]) {
+    const day = trip.days.find((item) => item.date === change.day);
+    const column = el("section", "closure-column");
+    const visits = el("ol", "closure-visits");
+    column.append(el("h4", "", label), visits);
+    for (const stop of day.stops) {
+      const row = el("li", stop.id === highlighted ? "closure-highlight" : "");
+      const text = el("div", "closure-visit-name", stop.name);
+      if (stop.id === highlighted) text.append(el("small", "", modification));
+      row.append(el("span", "stop-time", `${stop.start}–${stop.end}`), text);
+      visits.append(row);
+    }
+    if (!day.stops.length) column.append(el("p", "hint", "No visits scheduled."));
+    comparison.append(column);
+  }
+  panel.append(comparison, el("p", "hint", "Review the proposed change before applying it to your saved itinerary."));
+  const actions = el("div", "closure-actions");
+  const apply = el("button", "button button-primary", "Apply itinerary change");
+  const discard = el("button", "button button-secondary", "Keep saved itinerary");
+  for (const [button, path, pending] of [[apply, "/api/approve", "Applying the itinerary change…"],
+    [discard, "/api/discard", "Discarding the preview…"]]) {
+    button.type = "button";
+    button.dataset.liveAction = "";
+    button.addEventListener("click", () => send(path, {draft_id: draft.id}, pending));
+  }
+  actions.append(apply, discard);
+  panel.append(actions);
+  return panel;
+}
+
 function render() {
   const draft = state.draft;
   const trip = draft?.trip ?? state.approved;
   results.replaceChildren();
   results.hidden = !trip;
   if (!trip) return;
+  const closure = draft && state.approved && trip.changes.find((change) => change.kind === "closure");
   const heading = el("header", "trip-head");
   const top = el("div", "trip-head-top");
   const title = el("div", "trip-heading");
@@ -188,9 +234,9 @@ function render() {
   name.tabIndex = -1;
   title.append(el("p", "trip-country", trip.country), name);
   const actions = el("div", "trip-actions");
-  actions.append(el("span", draft ? "status pending" : "status", draft ? "Draft" : "Saved"));
+  actions.append(el("span", draft ? "status pending" : "status", closure ? "Repair preview" : draft ? "Draft" : "Saved"));
   top.append(title, actions);
-  if (draft) {
+  if (draft && !closure) {
     const approve = el("button", "button button-primary", trip.changes.length ? "Approve repair" : "Save itinerary");
     approve.type = "button";
     approve.dataset.liveAction = "";
@@ -210,6 +256,7 @@ function render() {
   }
   heading.append(top, summary);
   results.append(heading);
+  if (closure) results.append(closurePreview(closure, draft, state.approved));
   if (trip.warnings.length) {
     const panel = card("Checks still needed");
     panel.classList.add("live-issues");
@@ -219,7 +266,7 @@ function render() {
   const grid = el("div", "live-grid");
   const plan = el("div", "live-stack");
   plan.append(el("h3", "section-title", "Day-by-day itinerary"));
-  if (trip.changes.length && draft) {
+  if (trip.changes.length && draft && !closure) {
     const diff = card("Proposed changes");
     const rows = el("ul", "live-rows");
     for (const change of trip.changes) {
@@ -284,6 +331,8 @@ async function send(path, body, pending) {
     }
     showMessage(data.message, !response.ok, data.violations);
     if (response.ok && path === "/api/plan") byId("trip-title")?.focus();
+    if (response.ok && path === "/api/repair") byId("closure-preview")?.focus();
+    if (response.ok && (path === "/api/approve" || path === "/api/discard")) byId("trip-title")?.focus();
   } catch {
     showMessage("The server could not complete this request. Check the terminal and try again.", true);
   } finally {
