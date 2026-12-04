@@ -5,6 +5,7 @@ from datetime import date, timedelta
 from http.client import HTTPConnection
 from threading import Thread
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 from fia.contracts import ClosureEvent, Interval, RequestError
 from fia.llm.outputs import repair_event
@@ -12,10 +13,75 @@ from fia.llm.parley import ParleySettings
 from fia.live.intake import TripRequest, decode_brief, interpret_trip, select_dates
 from fia.live.planner import make_plan, opening_windows, repair_live, result_payload
 from fia.live.research import Destination, Listing, Research, Source, guide_listings, merge_listings
-from fia.web import DemoHandler, DemoServer
+from fia.web import DemoHandler, DemoServer, WebSession
 
 
 class LivePlanningTests(unittest.TestCase):
+    def test_named_restaurant_and_hotel_search_occupancy_in_trip_result(self) -> None:
+        today = date(2026, 12, 4)
+        text = "Guadalajara for one activity day, four adults and two rooms. Include dinner at Lunar Garden 2099."
+        request = decode_brief({"city": "Guadalajara", "must_do": ["Lunar Garden 2099"]}, text, today)
+        source = Source("Test provider", "https://example.test/guide")
+        city = Destination("Guadalajara", "Mexico", 20.67, -103.35, "UTC", source)
+        hotel = Listing("hotel", "Central Hotel", "hotel", city.coordinates, (source,))
+        research = Research(city, (), (hotel,), None, (), None, None, (source,), ())
+        result = result_payload(make_plan(request, select_dates(request, today), research, "test"))
+        params = parse_qs(urlsplit(result["hotels"][0]["rates"]).query)
+        self.assertEqual(result["hotel_occupancy"], {"adults": 4, "rooms": 2})
+        self.assertEqual((params["group_adults"], params["no_rooms"]), (["4"], ["2"]))
+        self.assertEqual(result["unplanned_requested_stops"], [
+            {"name": "Lunar Garden 2099", "reason": "Could not verify this place in the available sources."},
+        ])
+
+    def test_boston_library_to_finish_line_links_to_the_single_walking_leg(self) -> None:
+        today = date(2026, 12, 4)
+        source = Source("OSRM matrix", "https://example.test/table/v1/driving/full-day")
+        city = Destination("Boston", "United States", 42.34935, -71.07835, "UTC", source)
+        library = Listing("library", "Boston Public Library", "attraction", (42.34933, -71.07816), (source,))
+        finish = Listing("finish", "Marathon Finish Line", "attraction", (42.34979, -71.07848), (source,))
+        request = TripRequest("Boston", activity_days=1, must_do=(library.name, finish.name))
+        research = Research(city, (library, finish), (), None, (), None, None, (source,), ())
+
+        def routes(points, *, driving):
+            return {a: {b: 0 if a == b else 1 if a == "base" and b == "library" else 3 for b in points}
+                    for a in points}, source
+
+        with patch("fia.live.planner.route_matrix", side_effect=routes):
+            day = result_payload(make_plan(request, select_dates(request, today), research, "test"))["days"][0]
+        leg = next(leg for leg in day["legs"] if (leg["from"], leg["to"]) == (library.name, finish.name))
+        self.assertEqual(leg["route"]["label"], "Walking directions")
+        url = urlsplit(leg["route"]["url"])
+        self.assertEqual((url.netloc, url.path), ("www.google.com", "/maps/dir/"))
+        self.assertEqual(parse_qs(url.query), {
+            "api": ["1"], "origin": ["42.34933,-71.07816"], "destination": ["42.34979,-71.07848"], "travelmode": ["walking"],
+        })
+        self.assertEqual(day["routing_source"]["url"], source.url)
+
+    def test_rejected_boston_request_disables_previous_guadalajara_save_until_resumed(self) -> None:
+        today = date.today()
+        source = Source("Test provider", "https://example.test/guide")
+        research = Research(Destination("Guadalajara", "Mexico", 20.67, -103.35, "UTC", source),
+                            (), (), None, (), None, None, (source,), ())
+        request = TripRequest("Guadalajara", activity_days=1)
+        trip = make_plan(request, select_dates(request, today), research, "test")
+        session = WebSession(None)
+        handler = Mock()
+        handler.server.research_slots.acquire.return_value = True
+
+        def act(path, payload):
+            return DemoHandler._act_live(handler, path, payload, session)[0]
+
+        with (patch("fia.web.trip_completion", side_effect=[{"city": "Guadalajara"}, {"city": "Boston", "trip_days": 15}]),
+              patch("fia.web.plan_live", return_value=trip)):
+            self.assertEqual(act("/api/plan", {"message": "Guadalajara for one activity day"}), 200)
+            draft_id = session.version_id()
+            self.assertEqual(act("/api/plan", {"message": "A mandatory 15-day trip to Boston"}), 422)
+        self.assertTrue(session.state()["previous_result_only"])
+        self.assertEqual(session.state()["draft"]["trip"]["destination"], "Guadalajara")
+        self.assertEqual(act("/api/approve", {"draft_id": draft_id}), 409)
+        self.assertEqual(act("/api/resume", {"version_id": draft_id}), 200)
+        self.assertEqual(act("/api/approve", {"draft_id": draft_id}), 200)
+
     def test_spring_break_without_a_range_calls_parley_and_proposes_a_week(self) -> None:
         settings = ParleySettings("https://parley.api.mit.edu/v1", "test-key", "test-model")
         transport = Mock(return_value={"city": "Guadalajara", "origin": "Boston"})
