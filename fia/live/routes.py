@@ -8,6 +8,7 @@ from pathlib import Path
 from fia.contracts import RequestError
 from fia.llm.parley import ParleySettings, chat_completion
 from fia.live.intake import RoutePlace, TripClarification, TripDates, TripRequest
+from fia.live.progress import checkpoint, submit
 from fia.live.research import Source, _clean, _guide_page, guide_entries, guide_section, guide_source, normalized
 
 
@@ -65,8 +66,9 @@ def discover_route(request: TripRequest, settings: ParleySettings, *, country_ba
             count = country_bases if country_bases is not None else (2 if len(request.countries) == 1 and total_days >= 7 else 1)
             if supplied < count:
                 needs.append((country, count - supplied, supplied))
+        checkpoint("research")
         with ThreadPoolExecutor(max_workers=3) as pool:
-            tasks = [(country, count, supplied, pool.submit(_country_guide, country, request.countries))
+            tasks = [(country, count, supplied, submit(pool, _country_guide, country, request.countries))
                      for country, count, supplied in needs]
             groups, candidates, contexts = [], {}, []
             for country, count, supplied, work in tasks:

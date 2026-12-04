@@ -9,6 +9,7 @@ from fia.llm.outputs import ChangeReview, change_review
 from fia.llm.parley import ParleySettings, chat_completion
 from fia.live.intake import RoutePlace, _route_place
 from fia.live.planner import LiveDay, LiveTrip, _plan_stay, enrich_visits, is_nature, plan_route
+from fia.live.progress import checkpoint
 from fia.live.research import normalized, research_trip
 from fia.live.routes import discover_route
 
@@ -155,6 +156,7 @@ def _revise_day(trip: LiveTrip, revision: DayRevision, settings: ParleySettings,
     original = stay.research
     research = original
     known = (*research.places, *research.excursions)
+    checkpoint("research")
     if (nature and not any(is_nature(place) for place in known)) or (wanted and not any(wanted in normalized(place.name) for place in known)):
         local_request = replace(request, must_do=(revision.place,) if revision.place else ())
         fresh = research_trip(local_request, current.date, current.date, today)
@@ -186,6 +188,7 @@ def _revise_day(trip: LiveTrip, revision: DayRevision, settings: ParleySettings,
     if nature and not excursion and not any(is_nature(place) for place in research.places):
         raise RequestError(f"No mapped nature visit could be confirmed from {city.name} for this date.")
 
+    checkpoint("schedule")
     planned, warnings = _plan_stay(local_stay, current.stay_index, request, list(dict.fromkeys(required)),
                                   nature and not excursion, visited, nearby_nature=True)
     revised: LiveDay = planned[0]

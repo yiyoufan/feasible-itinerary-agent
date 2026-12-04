@@ -13,6 +13,7 @@ from fia.llm.outputs import ChangeReview
 from fia.llm.parley import ParleyParser, ParleySettings
 from fia.live.intake import MAX_TRIP_DAYS, RoutePlace, TripClarification, TripDates, TripRequest, interpret_trip, select_dates
 from fia.live.optimizer import optimize_day
+from fia.live.progress import checkpoint, submit
 from fia.live.research import Listing, MetroLine, Research, Source, distance_km, normalized, research_trip, route_matrix, weather_forecast
 from fia.live.routes import StayDates, discover_route, split_stays
 from fia.live.transport import Journey, JourneyMatrix, choose_journeys, directions
@@ -183,6 +184,7 @@ def _journey_matrix(points: dict[str, tuple[float, float]], metro: tuple[MetroLi
 def _day_trip(day: date, label: str, candidates: tuple[Listing, ...], required: frozenset[str], stay: LiveStay,
               routes: JourneyMatrix, driving: bool, stay_index: int,
               excursion: Listing | None = None) -> LiveDay:
+    checkpoint()
     research = stay.research
     bounds = _DAY_BOUNDS
     place_records = {}
@@ -486,6 +488,7 @@ def make_plan(request: TripRequest, dates: TripDates, research: Research | tuple
 
 
 def enrich_visits(trip: LiveTrip, settings: ParleySettings, only_days: frozenset[date] | None = None) -> LiveTrip:
+    checkpoint("verify")
     def visit_key(stay: LiveStay, place: Listing) -> tuple[str, str]:
         return stay.research.destination.name, place.id
 
@@ -544,6 +547,7 @@ def plan_live(request: str | TripRequest, settings: ParleySettings, today: date 
     if request.countries and not (request.trip_days or (request.arrival_date and request.departure_date) or request.requested_activity_days):
         duration = min(MAX_TRIP_DAYS, 4 + 3 * len(request.countries))
         request = replace(request, trip_days=duration, activity_days=duration - (2 if request.origin else 0))
+    checkpoint("research")
     route, route_sources = discover_route(request, settings)
     return plan_route(request, route, settings, today, route_sources)
 
@@ -553,6 +557,7 @@ def plan_route(request: TripRequest, route: tuple[RoutePlace, ...], settings: Pa
     date_request = replace(request, arrival_date=previous.dates.arrival, departure_date=previous.dates.departure) if previous else request
     dates = select_dates(date_request, today, route_stops=len(route))
     windows = split_stays(route, dates)
+    checkpoint("research")
     city_windows: dict[RoutePlace, tuple[date, date]] = {}
     for window in windows:
         start, _ = city_windows.get(window.city, (window.checkin, window.checkout))
@@ -561,9 +566,10 @@ def plan_route(request: TripRequest, route: tuple[RoutePlace, ...], settings: Pa
               if normalized(stay.dates.city.name) == normalized(city.name) and stay.dates.city.country_code == city.country_code
               and (stay.dates.checkin, stay.dates.checkout) == (start, end)}
     with ThreadPoolExecutor(max_workers=3) as pool:
-        work = {city: pool.submit(research_trip, replace(request, city=city.name, country_code=city.country_code), start, end, today)
+        work = {city: submit(pool, research_trip, replace(request, city=city.name, country_code=city.country_code), start, end, today)
                 for city, (start, end) in city_windows.items() if city not in reused}
         areas = tuple(reused[window.city] if window.city in reused else work[window.city].result() for window in windows)
+    checkpoint("schedule")
     trip = make_plan(request, dates, areas, settings.model, route_sources)
     if not previous:
         return enrich_visits(trip, settings)
@@ -636,6 +642,7 @@ def repair_live(
     if day < now.date():
         raise RequestError("Choose today or a future activity day to preview a repair.")
     clock = DemoClock(day, now.hour * 60 + now.minute) if day == now.date() else current.data.clock
+    checkpoint("research")
     points = {"base": stay.base, **{key: item.coordinates for key, item in current.entries.items()}}
     routes = _journey_matrix(points, stay.research.metro, current.mode == "Drive")
     journeys = routes.journeys
@@ -656,6 +663,7 @@ def repair_live(
         except (OSError, ValueError, KeyError, TypeError):
             warnings.append("The hourly forecast could not be refreshed for this preview.")
     live_data = replace(current.data, clock=clock, travel=travel, rain=rain)
+    checkpoint("schedule")
     if isinstance(event, Stop):
         place = live_data.places[event.place_id]
         reported_closed = replace(place, hours={**place.hours, day: ()})
@@ -674,6 +682,7 @@ def repair_live(
                         journeys=journeys, warnings=tuple(dict.fromkeys(warnings)))
     days = tuple(refreshed if item.date == day else item for item in trip.days)
     stays = tuple(replace(item, research=research) if index == current.stay_index else item for index, item in enumerate(trip.stays))
+    checkpoint("verify")
     return _refresh_rental_offers(replace(trip, days=days, stays=stays, changes=changes,
                                          checked_at=datetime.now().astimezone().isoformat(timespec="seconds")))
 
