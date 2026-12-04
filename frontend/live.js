@@ -88,6 +88,7 @@ function dayCard(day) {
       if (block.required) content.append(el("span", "stop-tag", "Must-do"));
     } else {
       content.append(el("h3", "", block.label));
+      if (block.kind === "lunch") content.append(lunchDetails(block));
       if (block.option) content.append(el("p", "hint", `Nearby option · ${block.option.name}`), locationLinks(block.option));
     }
     row.append(content);
@@ -102,6 +103,21 @@ function dayCard(day) {
   }
   if (day.evening) panel.append(dinnerOptions(day.evening));
   return panel;
+}
+
+function lunchDetails(block) {
+  const details = el("div", "live-lunch-details");
+  const place = block.restaurant;
+  if (!place) {
+    details.append(el("p", "hint", "Free for lunch or a rest. Nearby opening hours or walking time could not be confirmed for this break."),
+      links([{label: "Find lunch nearby", url: block.search}]));
+    return details;
+  }
+  const timing = `${place.meal_start}–${place.meal_end} · About ${place.walk_minutes} min walk each way`;
+  details.append(el("p", "", `Suggested lunch · ${place.name}${place.cuisine ? ` · ${place.cuisine}` : ""}`),
+    el("p", "hint", timing), el("p", "hint", place.hours),
+    links([{label: "Walk to the restaurant", url: place.directions}]), locationLinks(place));
+  return details;
 }
 
 function journeyRow(leg) {
@@ -240,6 +256,9 @@ function transferCard(transfer) {
 function revisionForm(trip) {
   const panel = card("Revise this itinerary");
   panel.classList.add("live-revision");
+  const help = el("p", "hint", "Replace a city or country, or change an activity day to city sights or nature. To report a delay or closure, save the itinerary and use Repair a day. Removing an individual stop on request is currently unavailable.");
+  help.id = "revision-help";
+  panel.append(help);
   const form = el("form");
   const scope = el("div", "field");
   const scopeLabel = el("label", "", "Apply to");
@@ -261,6 +280,7 @@ function revisionForm(trip) {
   label.htmlFor = "revision-message";
   const input = el("textarea");
   input.id = "revision-message";
+  input.setAttribute("aria-describedby", help.id);
   input.rows = 2;
   input.maxLength = 2000;
   input.required = true;
@@ -320,6 +340,12 @@ function render() {
   }
   if (actions.childElementCount) heading.append(actions);
   results.append(heading);
+  if (!previous && state.rental_changes?.length) {
+    const panel = card("Rental dates changed");
+    panel.classList.add("live-issues");
+    panel.append(warnings(state.rental_changes));
+    results.append(panel);
+  }
   if (previous) {
     const note = card("Itinerary from your previous request");
     note.classList.add("live-issues");
@@ -357,7 +383,7 @@ function render() {
     plan.append(diff);
   }
   if (trip.origin) plan.append(card(`Arrival in ${stays[0].destination} from ${trip.origin}`, dateText(trip.arrival)));
-  const calendar = [...trip.days, ...trip.transfers].sort((a, b) => (a.date ?? a.day).localeCompare(b.date ?? b.day));
+  const calendar = [...trip.days, ...trip.transfers, ...trip.open_days].sort((a, b) => (a.date ?? a.day).localeCompare(b.date ?? b.day));
   for (const item of calendar) plan.append(item.date ? dayCard(item) : transferCard(item));
   const research = el("aside", "live-stack");
   for (const stay of stays) research.append(hotelsCard(stay, trip.hotel_occupancy), weatherCard(stay));
