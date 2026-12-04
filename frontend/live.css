@@ -24,6 +24,9 @@
 .live-links { display: flex; flex-wrap: wrap; gap: .2rem .75rem; margin-top: .15rem; }
 .live-site a { color: #1c604f; text-underline-offset: .15em; }
 .live-links a { font-size: .875rem; }
+.live-dinner { border-top: 1px solid var(--edge); padding-top: .65rem; }
+.live-dinner summary { cursor: pointer; font-weight: 600; }
+.live-dinner[open] > summary { margin-bottom: .35rem; }
 .live-warnings { display: grid; gap: .3rem; margin: 0; padding-left: 1.15rem; color: #674421; font-size: .875rem; }
 .live-issues { margin-bottom: 1rem; background: #fffdf7; }
 .live-weather { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .5rem; }

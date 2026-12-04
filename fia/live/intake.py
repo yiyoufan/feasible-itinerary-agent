@@ -13,7 +13,8 @@ from fia.llm.parley import ParleySettings, ParleyTransport, chat_completion
 _PROMPT = Path(__file__).resolve().parents[1] / "llm" / "prompts" / "trip.md"
 _DAY = timedelta(days=1)
 _MESSAGE_LIMIT = 4_000
-_MAX_ACTIVITY_DAYS = 14
+MAX_TRIP_DAYS = 14
+TRIP_LIMIT_MESSAGE = f"The planner supports up to {MAX_TRIP_DAYS} calendar days, including travel days. Try a shorter trip."
 _NAMED_BREAK = re.compile(r"\b(?:(?:spring|winter|summer|fall|autumn|school|easter)\s+break|reading\s+week)\b", re.I)
 _MONTH_WORD = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?"
 _DAY_NUMBER = r"(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?\b"
@@ -22,7 +23,7 @@ _DATE_TEXT = re.compile(rf"\b(?:\d{{4}}[-/]\d{{1,2}}[-/]\d{{1,2}}|\d{{1,2}}[/-]\
 _NUMBER_WORDS = {word: number for number, word in enumerate(
     "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty".split()
 )} | {"a": 1, "an": 1}
-_DURATION = rf"(?P<count>\d+|{'|'.join(_NUMBER_WORDS)})[\s\-–‑]+(?P<kind>(?:(?:full|activity|sightseeing)[ -]+)+)?(?P<unit>days?|weeks?)\b"
+_DURATION = rf"(?P<count>\d+|{'|'.join(_NUMBER_WORDS)})[\s\-–‑]+(?P<kind>(?:(?:full|activity|sightseeing)[ -]+)+)?(?P<unit>days?|weeks?|nights?)\b"
 _DURATION_TEXT = re.compile(rf"\b{_DURATION}", re.I)
 _MONTH_DURATION = re.compile(rf"\b(?P<month>{_MONTH_WORD})(?:\s+(?P<year>\d{{4}}))?\s+{_DURATION}", re.I)
 _TRIP_LENGTH = re.compile(r"^\s*(?:(?:long|total)\s+)?(?:trip|vacation|holiday|break|stay|in total)\b", re.I)
@@ -37,6 +38,12 @@ class TripClarification(RequestError):
     def __init__(self, field: str, message: str) -> None:
         super().__init__(message)
         self.field = field
+
+
+@dataclass(frozen=True)
+class RoutePlace:
+    name: str
+    country_code: str = ""
 
 
 @dataclass(frozen=True)
@@ -61,6 +68,12 @@ class TripRequest:
     interests: tuple[str, ...] = ()
     trip_days: int | None = None
     local_only: bool = False
+    cities: tuple[RoutePlace, ...] = ()
+    countries: tuple[RoutePlace, ...] = ()
+    return_city: RoutePlace | None = None
+    return_to_first_city: bool = False
+    intercity_mode: str | None = None
+    requested_activity_days: int | None = None
 
 
 @dataclass(frozen=True)
@@ -116,12 +129,36 @@ def _list(value: object, limit: int) -> tuple[str, ...]:
 def _duration_days(match: re.Match[str]) -> int:
     count = match["count"].casefold()
     # Only comparisons against the supported limits matter for very large counts.
-    amount = int(count[:5]) if count.isdecimal() else _NUMBER_WORDS[count]
-    return amount * (7 if match["unit"].casefold().startswith("week") else 1)
+    amount = int(count.lstrip("0")[:5] or "0") if count.isdecimal() else _NUMBER_WORDS[count]
+    unit = match["unit"].casefold()
+    return amount * (7 if unit.startswith("week") else 1) + unit.startswith("night")
 
 
 def _name_key(value: str) -> str:
     return "".join(char for char in unicodedata.normalize("NFD", value.casefold()) if not unicodedata.combining(char))
+
+
+def _country_code(value: object) -> str:
+    code = _string(value, 8).upper()
+    return code if re.fullmatch(r"[A-Z]{2}", code) else ""
+
+
+def _route_place(value: object, text: str) -> RoutePlace:
+    if isinstance(value, dict):
+        name = _string(value.get("name"), 100)
+        evidence = _string(value.get("evidence"), 150) or name
+        if name and re.search(rf"(?<!\w){re.escape(_name_key(evidence))}(?!\w)", _name_key(text)):
+            return RoutePlace(name, _country_code(value.get("country_code")))
+    raise TripClarification("destination", "Which cities or countries should be included in the route? List them in the order you want to visit.")
+
+
+def _route_places(value: object, text: str) -> tuple[RoutePlace, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or len(value) > MAX_TRIP_DAYS:
+        raise TripClarification("destination", "Which cities or countries should be included in this trip?")
+    places = tuple(_route_place(item, text) for item in value)
+    return tuple(place for index, place in enumerate(places) if index == 0 or places[index - 1] != place)
 
 
 def _lengths(value: dict, text: str) -> tuple[int | None, int | None]:
@@ -151,10 +188,11 @@ def _lengths(value: dict, text: str) -> tuple[int | None, int | None]:
 def decode_brief(value: object, text: str, today: date | None = None) -> TripRequest:
     if not isinstance(value, dict):
         raise RequestError("I couldn't read the trip request. Try including your destination and trip length.")
-    city = _string(value.get("city"), 100)
-    if not city:
-        raise TripClarification("destination", "Which city would you like to visit?")
-    country = _string(value.get("country_code"), 8).upper()
+    cities = _route_places(value.get("cities"), text)
+    countries = tuple(dict.fromkeys(_route_places(value.get("countries"), text)))
+    primary = next(iter(cities or countries), RoutePlace(_string(value.get("city"), 100), _country_code(value.get("country_code"))))
+    if not primary.name:
+        raise TripClarification("destination", "Which city or country would you like to visit?")
     month = _string(value.get("month"), 7)
     arrival, departure = _date(value.get("arrival_date")), _date(value.get("departure_date"))
     reference = today or date.today()
@@ -172,7 +210,7 @@ def decode_brief(value: object, text: str, today: date | None = None) -> TripReq
         _date(f"{month}-01")
     origin = _string(value.get("origin"), 100)
     origin_key = _name_key(origin)
-    if origin and (origin_key == _name_key(city) or not re.search(rf"(?<!\w){re.escape(origin_key)}(?!\w)", _name_key(text))):
+    if origin and (origin_key == _name_key(primary.name) or not re.search(rf"(?<!\w){re.escape(origin_key)}(?!\w)", _name_key(text))):
         origin = ""
     local_evidence = _string(value.get("local_only_evidence"), 200)
     local_only = bool(local_evidence and local_evidence.casefold() in text.casefold() and _LOCAL_REQUEST.search(local_evidence))
@@ -184,22 +222,27 @@ def decode_brief(value: object, text: str, today: date | None = None) -> TripReq
     departure_time = _string(value.get("departure_time"), 5)
     amounts = {float((match[1] or match[2]).replace(",", "")) for match in _DOLLARS.finditer(text)}
     trip_days, days = _lengths(value, text)
+    requested_activity_days = days
     if days is None and trip_days is None and _NAMED_BREAK.search(text) and not (arrival and departure):
         trip_days = 7
     travel_days = 2 if origin else 0
-    if trip_days is not None and not 1 <= trip_days <= _MAX_ACTIVITY_DAYS + travel_days:
-        raise RequestError(f"This planner supports up to {_MAX_ACTIVITY_DAYS + travel_days} calendar days for this trip.")
+    span = (departure - arrival).days + 1 if arrival is not None and departure is not None else None
+    if any(count is not None and count > MAX_TRIP_DAYS for count in (
+        trip_days, span, requested_activity_days + travel_days if requested_activity_days is not None else None,
+    )):
+        raise RequestError(TRIP_LIMIT_MESSAGE)
     if days is None:
         if trip_days is not None:
             days = trip_days - travel_days
         elif arrival is not None and departure is not None:
             days = (departure - arrival).days + 1 - travel_days
-    if days is not None and not 1 <= days <= _MAX_ACTIVITY_DAYS:
-        raise RequestError(f"Choose dates with one to {_MAX_ACTIVITY_DAYS} full activity days, allowing for any travel days.")
-    must_do = tuple(item for item in _list(value.get("must_do"), 8) if item.casefold() in text.casefold())
+    if days is not None and days < 1:
+        raise RequestError("Choose dates with at least one full activity day, allowing for any travel days.")
+    must_do = tuple(item for item in _list(value.get("must_do"), 8) if _name_key(item) in _name_key(text))
+    intercity_mode = _string(value.get("intercity_mode"), 10)
     return TripRequest(
-        city=city,
-        country_code=country if re.fullmatch(r"[A-Z]{2}", country) else "",
+        city=primary.name,
+        country_code=primary.country_code,
         origin=origin or None,
         month=month or None,
         arrival_date=arrival,
@@ -218,6 +261,12 @@ def decode_brief(value: object, text: str, today: date | None = None) -> TripReq
         interests=_list(value.get("interests"), 5),
         trip_days=trip_days,
         local_only=local_only,
+        cities=cities,
+        countries=countries,
+        return_city=_route_place(value["return_city"], text) if value.get("return_city") is not None else None,
+        return_to_first_city=value.get("return_to_first_city") is True,
+        intercity_mode=intercity_mode if intercity_mode in {"flight", "bus", "train", "drive"} else None,
+        requested_activity_days=requested_activity_days,
     )
 
 
@@ -247,9 +296,23 @@ def interpret_trip(text: str, settings: ParleySettings, today: date, transport: 
     return decode_brief(trip_completion(text, settings, today, transport), text, today)
 
 
-def select_dates(request: TripRequest, today: date) -> TripDates:
+def select_dates(request: TripRequest, today: date, *, route_stops: int = 1) -> TripDates:
     flight = bool(request.origin)
-    minimum_span = request.activity_days + (1 if flight else -1)
+    travel_days = 2 if flight else 0
+    calendar_days = request.trip_days
+    if calendar_days is None and request.arrival_date and request.departure_date:
+        calendar_days = (request.departure_date - request.arrival_date).days + 1
+    if calendar_days is not None and calendar_days > MAX_TRIP_DAYS:
+        raise RequestError(TRIP_LIMIT_MESSAGE)
+    required_days = request.activity_days
+    if route_stops > 1:
+        visits = request.requested_activity_days or (request.activity_days if calendar_days is None else 0)
+        required_days = max(route_stops, visits) + route_stops - 1
+        if calendar_days is not None and required_days + travel_days > calendar_days:
+            raise RequestError("This route needs at least one activity day in each city and a day between cities. Add days or choose fewer stops.")
+    minimum_span = required_days + travel_days - 1
+    if minimum_span >= MAX_TRIP_DAYS:
+        raise RequestError(TRIP_LIMIT_MESSAGE)
     exact_span = request.trip_days - 1 if request.trip_days is not None else None
     if exact_span is not None and exact_span < minimum_span:
         raise RequestError("The trip length leaves too few full activity days after travel. Adjust the trip length or activity days.")
@@ -279,7 +342,7 @@ def select_dates(request: TripRequest, today: date) -> TripDates:
             end = week + timedelta(days=(request.departure_weekday - week.weekday()) % 7)
         else:
             end = earliest_end
-        if end < earliest_end or (end - start).days > _MAX_ACTIVITY_DAYS - 1 + (2 if flight else 0):
+        if end < earliest_end or (end - start).days >= MAX_TRIP_DAYS:
             continue
         if exact_span is not None and end != earliest_end:
             continue
@@ -291,5 +354,6 @@ def select_dates(request: TripRequest, today: date) -> TripDates:
         raise RequestError("The arrival and return constraints leave too few full activity days. Try an earlier arrival or a later return.")
     start, end = options[0]
     first_activity = start + _DAY if flight else start
-    days = tuple(first_activity + timedelta(days=offset) for offset in range(request.activity_days))
+    activity_count = (end - start).days + 1 - travel_days if route_stops > 1 else request.activity_days
+    days = tuple(first_activity + timedelta(days=offset) for offset in range(activity_count))
     return TripDates(start, end, days, tuple(options[1:4]))

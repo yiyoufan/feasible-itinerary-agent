@@ -72,6 +72,9 @@ class Listing:
     outdoor: bool = False
     budget: bool = False
     airport_code: str | None = None
+    visit_minutes: int | None = None
+    duration_source: Source | None = None
+    cuisine: str | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +88,8 @@ class Research:
     forecast: dict | None
     sources: tuple[Source, ...]
     gaps: tuple[str, ...]
+    dining: tuple[Listing, ...] = ()
+    excursions: tuple[Listing, ...] = ()
 
 
 def public_url(value: object) -> str | None:
@@ -191,10 +196,49 @@ def _coords(latitude, longitude) -> tuple[float, float] | None:
     return pair if abs(pair[0]) <= 90 and abs(pair[1]) <= 180 else None
 
 
-_TEMPLATE = re.compile(r"\{\{\s*(see|do|sleep|listing|poi|marker)\s*\|", re.IGNORECASE)
+_TEMPLATE = re.compile(r"\{\{\s*(see|do|eat|sleep|listing|poi|marker)\s*\|", re.IGNORECASE)
 _FIELD = re.compile(r"\|\s*([a-z][a-z0-9_ -]*)\s*=", re.IGNORECASE)
 _HEADING = re.compile(r"(?m)^={2,5}\s*([^=\n]+?)\s*={2,5}\s*$")
 _BRACE = re.compile(r"\{\{|\}\}")
+_GUIDE_BULLET = re.compile(r"(?ms)^\*(?![*#:])[ \t]*(.*?)(?=^\*(?![*#:])|\Z)")
+_WIKI_LINK = re.compile(r"\[\[([^\]|#:]+)(?:\|[^\]]+)?\]\]")
+_VISIT_DURATION = re.compile(r"\b(?:\d+(?:\.\d+)?\s*[-–]\s*)?(\d+(?:\.\d+)?)[\s-]*(hours?|hrs?|h|min(?:ute)?s?)\b", re.I)
+_VISIT_CONTEXT = re.compile(r"\b(?:allow|spend|give yourself|set aside|plan (?:on|for)|(?:visit|tour|hike|walk) (?:usually |typically )?(?:takes?|lasts?))\b", re.I)
+
+
+def guide_source(title: str) -> Source:
+    return Source("Wikivoyage", "https://en.wikivoyage.org/wiki/" + quote(title.replace(" ", "_"), safe="/"))
+
+
+def guide_section(text: str, heading: str) -> str:
+    section = re.search(rf"(?ims)^==[ \t]*{re.escape(heading)}[ \t]*==[ \t]*\r?\n(.*?)(?=^==[^=]|\Z)", text)
+    return section[1] if section else ""
+
+
+def guide_entries(section: str) -> list[tuple[str, str]]:
+    entries = []
+    for bullet in _GUIDE_BULLET.finditer(section):
+        link = _WIKI_LINK.search(bullet[1])
+        if link:
+            description = re.sub(r"^\s*(?:\|[^\n]*?\}\})?\s*[-–—,:]*\s*", "", bullet[1][link.end():])
+            entries.append((link[1].strip(), description))
+    return entries
+
+
+def _visit_minutes(text: str) -> int | None:
+    text = _clean(text)
+    for match in _VISIT_DURATION.finditer(text):
+        before = re.split(r"[.!?]", text[max(0, match.start() - 50):match.start()])[-1]
+        after = text[match.end():match.end() + 35]
+        if not (_VISIT_CONTEXT.search(before) or re.match(r"\s+(?:(?:guided|walking)\s+)?(?:visit|tour|hike)\b", after, re.I)):
+            continue
+        # Directions and opening times may also contain durations.
+        if re.search(r"\b(?:by bus|by train|drive|transfer|queue|ticket office)\b", before + after, re.I):
+            continue
+        minutes = round(float(match[1]) * (60 if match[2].casefold().startswith("h") else 1))
+        if 20 <= minutes <= 8 * 60:
+            return minutes
+    return None
 
 
 def _template_fields(text: str, start: int) -> dict[str, str]:
@@ -212,7 +256,7 @@ def _template_fields(text: str, start: int) -> dict[str, str]:
 
 
 def guide_listings(title: str, text: str) -> list[Listing]:
-    url = "https://en.wikivoyage.org/wiki/" + quote(title.replace(" ", "_"), safe="/")
+    source = guide_source(title)
     headings = [(match.start(), match[1].lower()) for match in _HEADING.finditer(text)]
     positions = [position for position, _ in headings]
     result = []
@@ -233,16 +277,20 @@ def guide_listings(title: str, text: str) -> list[Listing]:
             category = "airport"
         elif kind in {"sleep", "hotel", "hostel"}:
             category = "hotel"
+        elif kind in {"eat", "restaurant"} or (kind == "listing" and heading == "eat"):
+            category = "dining"
         elif kind in {"see", "do", "attraction"}:
             category = "nature" if re.search(r"\b(national park|nature reserve|biosphere reserve|waterfall|bosque|parque nacional|laguna|canyon|barranca|lake)\b", name, re.I) else "attraction"
         else:
             continue
         point = _coords(fields.get("lat"), fields.get("long", fields.get("lon")))
+        visit = _visit_minutes(fields.get("content", "")) if category in {"attraction", "nature"} else None
         result.append(Listing(
-            "guide:" + normalized(name), name, category, point, (Source("Wikivoyage", url),),
+            "guide:" + normalized(name), name, category, point, (source,),
             public_url(fields.get("url")), _clean(fields.get("hours", "")) or None,
             outdoor=category == "nature" or bool(re.search(r"\bplaza|park|garden|parque|mirador\b", name, re.I)),
             budget="budget" in heading or "hostel" in name.lower(), airport_code=code[1].upper() if code and category == "airport" else None,
+            visit_minutes=visit, duration_source=source if visit else None,
         ))
     return result
 
@@ -256,7 +304,40 @@ def _guide_page(title: str) -> tuple[str, str]:
     return page["title"], page.get("revisions", [{"slots": {"main": {"content": ""}}}])[0]["slots"]["main"]["content"]
 
 
-def _guides(city: Destination) -> list[Listing]:
+def _excursion_listings(title: str, text: str, required: tuple[str, ...]) -> list[Listing]:
+    requested = {normalized(name) for name in required}
+    possibilities = [
+        (name, description) for name, description in guide_entries(guide_section(text, "go next"))
+        if normalized(name) in requested or re.search(r"\b(?:day trip|day tour|ruins?|archaeological|national park|waterfalls?)\b", description, re.I)
+    ]
+    possibilities.sort(key=lambda item: (normalized(item[0]) not in requested,
+                                        not bool(re.search(r"\b(?:day trip|train|heritage|famous|world)\b", item[1], re.I))))
+    result = []
+    for name, description in possibilities[:3]:
+        try:
+            page, detail = _guide_page(name)
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            continue
+        access = guide_section(detail, "get in")
+        day_trip = re.search(r"\bday[- ]trips?\b", access, re.I) and normalized(title) in normalized(access)
+        direct_reference = re.search(r"\b(?:day trip|day tour)\b", description, re.I)
+        if not (day_trip or direct_reference):
+            continue
+        source = guide_source(page)
+        admission = access + guide_section(detail, "fees and permits")
+        official = re.search(r"\[(https?://\S+?)\s+[^\]\n]*\bofficial\b[^\]\n]*\]", admission, re.I)
+        visit = _visit_minutes(guide_section(detail, "see"))
+        result.append(Listing(
+            "excursion:" + normalized(page), page, "excursion", None, (guide_source(title), source),
+            public_url(official[1]) if official else None, outdoor=True,
+            visit_minutes=visit, duration_source=source if visit else None,
+        ))
+        if not requested or normalized(page) in requested:
+            break
+    return result
+
+
+def _guides(city: Destination, required: tuple[str, ...] = ()) -> list[Listing]:
     title, text = _guide_page(city.name)
     if not text or "{{disamb" in text[:250].lower():
         body, _ = _get(_WIKIVOYAGE, {
@@ -266,6 +347,7 @@ def _guides(city: Destination) -> list[Listing]:
         if options:
             title, text = _guide_page(options[0]["title"])
     listings = guide_listings(title, text)
+    listings.extend(_excursion_listings(title, text, required))
     if sum(item.category == "attraction" and item.coordinates is not None for item in listings) < 5 or sum(item.category == "hotel" and item.coordinates is not None for item in listings) < 2:
         district_pattern = re.compile(r"\[\[((?:" + re.escape(title) + r")?/[^|#\]]+)")
         lodging = re.search(r"(?ims)^==\s*Sleep\s*==\s*(.*?)(?=^==[^=]|\Z)", text)
@@ -289,6 +371,7 @@ def _map_places(city: Destination, include_nature: bool) -> list[Listing]:
         f'nwr(around:8500,{center})["tourism"~"^(hotel|hostel|guest_house)$"]["name"];out center 100;'
         f'nwr(around:9000,{center})["railway"~"^(station|halt|tram_stop)$"]["name"];out center 70;'
         f'nwr(around:55000,{center})["aeroway"="aerodrome"]["iata"]["name"];out center 8;'
+        f'nwr(around:4500,{center})["amenity"="restaurant"]["name"]["opening_hours"];out center 65;'
     )
     if include_nature:
         query += f'(nwr(around:48000,{center})["leisure"="nature_reserve"]["name"];nwr(around:48000,{center})["waterway"="waterfall"]["name"];);out center 80;'
@@ -304,6 +387,8 @@ def _map_places(city: Destination, include_nature: bool) -> list[Listing]:
         how = tags.get("tourism")
         if tags.get("aeroway") == "aerodrome":
             category = "airport"
+        elif tags.get("amenity") == "restaurant":
+            category = "dining"
         elif tags.get("railway"):
             category = "transit"
         elif how in {"hotel", "hostel", "guest_house"}:
@@ -320,6 +405,7 @@ def _map_places(city: Destination, include_nature: bool) -> list[Listing]:
             mapped_hours=tags.get("opening_hours"),
             outdoor=category == "nature" or how == "viewpoint", budget=how in {"hostel", "guest_house"},
             airport_code=tags.get("iata"),
+            cuisine=tags.get("cuisine", "").replace(";", ", ").replace("_", " ") or None,
         ))
     return result
 
@@ -389,6 +475,17 @@ def _photon_places(body: dict, category: str, center: tuple[float, float], radiu
 def _map_lookup(city: Destination, listing: Listing) -> Listing | None:
     point = listing.coordinates or city.coordinates
     body = _photon("api/", {"q": listing.name, "lat": point[0], "lon": point[1], "zoom": 11, "limit": 5})
+    if listing.id.startswith("lookup:"):
+        # A same-name shop or restaurant does not establish the location of a requested attraction.
+        features = []
+        for feature in body.get("features", []):
+            props = feature.get("properties", {})
+            tag, value = props.get("osm_key"), props.get("osm_value")
+            if (tag == "historic" or tag == "tourism" and value in {"museum", "gallery", "attraction", "viewpoint", "artwork", "zoo"}
+                    or tag == "leisure" and value in {"park", "garden", "nature_reserve"}
+                    or tag == "amenity" and value in {"place_of_worship", "theatre", "arts_centre", "marketplace", "library"}):
+                features.append(feature)
+        body = {"features": features}
     for candidate in _photon_places(body, listing.category, point, 2 if listing.coordinates else 22):
         if normalized(candidate.name) == normalized(listing.name):
             return replace(listing, coordinates=listing.coordinates or candidate.coordinates,
@@ -404,6 +501,7 @@ def _nearby_map_type(city: Destination, category: str, tag: str) -> list[Listing
 _PHOTON_FALLBACK = (
     ("tourism:museum", "attraction", 8), ("tourism:attraction", "attraction", 8), ("tourism:viewpoint", "attraction", 8),
     ("tourism:hotel", "hotel", 8), ("tourism:guest_house", "hotel", 8), ("railway:station", "transit", 8),
+    ("amenity:restaurant", "dining", 6),
 )
 
 
@@ -477,6 +575,7 @@ def merge_listings(guides: list[Listing], mapped: list[Listing], articles: list[
             entry, coordinates=coords, sources=sources,
             website=(point.website if point else None) or entry.website,
             mapped_hours=point.mapped_hours if point else None,
+            cuisine=(point.cuisine if point else None) or entry.cuisine,
         ))
 
     for entry in mapped:
@@ -492,6 +591,38 @@ def merge_listings(guides: list[Listing], mapped: list[Listing], articles: list[
         if entry.coordinates and entry.id not in unique:
             unique[entry.id] = entry
     return list(unique.values())
+
+
+def _lookup_visit_time(place: Listing) -> Listing:
+    name = place.name.replace('"', "")
+    query = f'"{name}" (hours OR minutes)'
+    body, _ = _get(_WIKIVOYAGE, {
+        "action": "query", "list": "search", "srsearch": query, "srlimit": 3, "format": "json",
+    }, timeout=6, retries=0)
+    for result in body.get("query", {}).get("search", []):
+        snippet = result.get("snippet", "")
+        if normalized(place.name) not in normalized(_clean(snippet) + " " + result["title"]):
+            continue
+        minutes = _visit_minutes(snippet)
+        if minutes:
+            return replace(place, visit_minutes=minutes, duration_source=guide_source(result["title"]))
+    return place
+
+
+def _check_visit_times(venues: list[Listing], required: tuple[str, ...]) -> list[Listing]:
+    candidates = sorted(
+        (p for p in venues if p.category in {"attraction", "nature"} and p.visit_minutes is None),
+        key=lambda p: (not any(normalized(name) in normalized(p.name) for name in required), -len(p.sources)),
+    )[:3]
+    checked = {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        tasks = [(place.id, pool.submit(_lookup_visit_time, place)) for place in candidates]
+        for key, task in tasks:
+            try:
+                checked[key] = task.result()
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+    return [checked.get(place.id, place) for place in venues]
 
 
 def _history(city: Destination, month: int, today: date) -> tuple[dict, Source]:
@@ -546,7 +677,7 @@ def research_trip(request: TripRequest, start: date, end: date, today: date) -> 
     gaps = []
     sources = [city.source]
     with ThreadPoolExecutor(max_workers=5) as pool:
-        guide_future = pool.submit(_guides, city)
+        guide_future = pool.submit(_guides, city, request.must_do)
         map_future = pool.submit(_map_places_with_fallback, city, request.nature_day, gaps)
         wiki_future = pool.submit(_nearby_articles, city)
         weather_future = pool.submit(_history, city, start.month, today)
@@ -573,6 +704,7 @@ def research_trip(request: TripRequest, start: date, end: date, today: date) -> 
             except (OSError, ValueError, KeyError, TypeError):
                 gaps.append("The hourly forecast was unavailable.")
 
+    excursions = tuple(place for place in rows[0] if place.category == "excursion")
     venues = merge_listings(*rows)
     if sum(place.category == "hotel" for place in venues) < 2:
         try:
@@ -584,7 +716,13 @@ def research_trip(request: TripRequest, start: date, end: date, today: date) -> 
             venues.extend(_nearby_map_type(city, "transit", "railway:station"))
         except (OSError, ValueError, TypeError):
             gaps.append("Mapped transit stops could not be checked.")
+    if sum(place.category == "dining" for place in venues) < 3:
+        try:
+            venues = merge_listings(venues, _nearby_map_type(city, "dining", "amenity:restaurant"), [])
+        except (OSError, ValueError, TypeError):
+            gaps.append("The independent dinner lookup was unavailable.")
     venues = _corroborate(city, venues, request)
+    venues = _check_visit_times(venues, request.must_do)
     airports = [p for p in venues if p.category == "airport" and p.airport_code and p.coordinates]
     if request.origin and not airports:
         try:
@@ -598,6 +736,7 @@ def research_trip(request: TripRequest, start: date, end: date, today: date) -> 
         city, tuple(p for p in venues if p.category in {"attraction", "nature"}),
         tuple(p for p in venues if p.category == "hotel"), airports[0] if airports else None,
         tuple(p for p in venues if p.category == "transit"), weather, forecast, tuple(sources), tuple(gaps),
+        tuple(p for p in venues if p.category == "dining"), excursions,
     )
 
 

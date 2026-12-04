@@ -55,27 +55,60 @@ function locationLinks(item) {
 }
 
 function dayCard(day) {
-  const panel = card(`${dateText(day.date)} · ${day.label}`, `${day.mode} · ${day.optimizer}`);
+  const panel = card([dateText(day.date), day.city, day.label].filter(Boolean).join(" · "), day.excursion ? "Day reserved" : day.mode);
+  if (day.excursion) {
+    const excursion = day.excursion;
+    const duration = excursion.visit_minutes ? ` Allow about ${excursion.visit_minutes} minutes at the site, depending on the route.` : "";
+    panel.append(el("h3", "", excursion.name),
+      el("p", "hint", `Keep the day for the visit and round-trip transport.${duration} Check timed entry and both directions of travel.`),
+      locationLinks(excursion), links([excursion.duration_source, {label: "Check tickets and transportation", url: excursion.booking}].filter(Boolean)));
+    return panel;
+  }
   const visits = el("ol", "live-rows");
-  for (const stop of day.stops) {
+  const blocks = [...day.stops, ...(day.free_time ?? [])].sort((a, b) => a.start.localeCompare(b.start));
+  for (const block of blocks) {
     const row = el("li", "live-stop");
-    row.append(el("time", "stop-time", `${stop.start}–${stop.end}`));
+    row.append(el("time", "stop-time", `${block.start}–${block.end}`));
     const content = el("div");
-    content.append(el("h3", "", stop.name), el("p", "hint", stop.hours), locationLinks(stop));
-    if (stop.required) content.append(el("span", "stop-tag", "Must-do"));
+    if (block.name) {
+      const detail = block.visit_minutes ? `${block.visit_minutes} min${block.duration_source ? "" : " estimated"} · ${block.hours}` : block.hours;
+      content.append(el("h3", "", block.name), el("p", "hint", detail), locationLinks(block));
+      if (block.duration_source) content.append(links([{label: "Visit length source", url: block.duration_source.url}]));
+      if (block.required) content.append(el("span", "stop-tag", "Must-do"));
+    } else {
+      content.append(el("h3", "", block.label));
+      if (block.option) content.append(el("p", "hint", `Nearby option · ${block.option.name}`), locationLinks(block.option));
+    }
     row.append(content);
     visits.append(row);
   }
-  panel.append(visits);
+  if (blocks.length) panel.append(visits);
   if (day.warnings.length) panel.append(warnings(day.warnings));
   if (day.route_source) panel.append(links([day.route_source]));
+  if (day.evening) panel.append(dinnerOptions(day.evening));
   return panel;
 }
 
-function hotelsCard(trip) {
-  const panel = card("Stays to check", `${trip.nights} nights`);
+function dinnerOptions(evening) {
+  const panel = el("details", "live-dinner");
+  panel.append(el("summary", "", "Dinner options"));
   const list = el("ul", "live-rows");
-  for (const hotel of trip.hotels) {
+  for (const option of evening.options) {
+    const row = el("li");
+    const detail = [option.cuisine, option.check_hours ? "Check dinner hours" : `Usual hours fit dinner around ${option.time}`].filter(Boolean).join(" · ");
+    row.append(el("h3", "", option.name), el("p", "hint", detail), locationLinks(option));
+    list.append(row);
+  }
+  if (evening.options.length) panel.append(list);
+  if (evening.options.length < 3) panel.append(links([{label: "Find more restaurants nearby", url: evening.search}]));
+  return panel;
+}
+
+function hotelsCard(stay) {
+  const panel = card(`Stays in ${stay.destination}`, `${stay.nights} ${stay.nights === 1 ? "night" : "nights"}`);
+  if (stay.checkin) panel.append(el("p", "hint", `${dateText(stay.checkin)} to ${dateText(stay.checkout)} · Based at ${stay.base}`));
+  const list = el("ul", "live-rows");
+  for (const hotel of stay.hotels) {
     const row = el("li");
     row.append(el("h3", "", hotel.name));
     const detail = [hotel.budget_listing ? "Budget listing" : "", hotel.transit || ""].filter(Boolean).join(" · ");
@@ -83,7 +116,7 @@ function hotelsCard(trip) {
     row.append(links([{label: "Check rates", url: hotel.rates}, {label: "Transit stop", url: hotel.transit_map}]), locationLinks(hotel));
     list.append(row);
   }
-  if (trip.hotels.length) panel.append(list);
+  if (stay.hotels.length) panel.append(list);
   else panel.append(el("p", "hint", "No mapped stay was found in the available sources."));
   return panel;
 }
@@ -108,9 +141,9 @@ function budgetCard(trip) {
   return panel;
 }
 
-function weatherCard(trip) {
-  const stats = trip.weather;
-  const panel = card("Seasonal weather", stats ? `${stats.first_year}–${stats.last_year} records` : "Archive unavailable");
+function weatherCard(stay) {
+  const stats = stay.weather;
+  const panel = card(`Weather in ${stay.destination}`, stats ? `${stats.first_year}–${stats.last_year} records` : "Archive unavailable");
   if (!stats) return panel;
   const grid = el("div", "live-weather");
   for (const [value, label] of [[`${stats.avg_high_c}°C`, "Typical high"], [`${stats.avg_low_c}°C`, "Typical low"], [`${stats.wet_day_percent}%`, "Wet days"]]) {
@@ -118,8 +151,8 @@ function weatherCard(trip) {
     column.append(el("strong", "", value), el("span", "hint", label));
     grid.append(column);
   }
-  panel.append(grid, el("p", "hint", `Based on ${stats.days} past days in the same month. ${trip.forecast_checked ? "The hourly forecast was also checked." : "The travel dates need a forecast closer to departure."}`));
-  panel.append(links(trip.sources.filter((source) => source.label.includes("weather") || source.label.includes("archive") || source.label.includes("forecast"))));
+  panel.append(grid, el("p", "hint", `Based on ${stats.days} past days in the same month. ${stay.forecast_checked ? "The hourly forecast was also checked." : "The travel dates need a forecast closer to departure."}`));
+  panel.append(links(stay.sources.filter((source) => source.label.includes("weather") || source.label.includes("archive") || source.label.includes("forecast"))));
   return panel;
 }
 
@@ -132,8 +165,8 @@ function repairForm(trip) {
   dateLabel.htmlFor = "repair-date";
   const dates = el("select");
   dates.id = "repair-date";
-  for (const day of trip.days) {
-    const option = el("option", "", `${dateText(day.date)} · ${day.label}`);
+  for (const day of trip.days.filter((item) => !item.excursion)) {
+    const option = el("option", "", [dateText(day.date), day.city, day.label].filter(Boolean).join(" · "));
     option.value = day.date;
     dates.append(option);
   }
@@ -159,6 +192,18 @@ function repairForm(trip) {
   return panel;
 }
 
+function transferCard(transfer) {
+  const title = transfer.kind === "intercity" ? `${transfer.from} → ${transfer.to}` : transfer.label;
+  const panel = card(title, dateText(transfer.day));
+  if (transfer.terminal) {
+    panel.append(el("p", "", `Leave the base at ${transfer.leave}. Reach the terminal by ${transfer.terminal}. Departure ${transfer.flight}.`));
+  }
+  panel.append(el("p", "hint", transfer.detail));
+  if (transfer.options) panel.append(links(transfer.options));
+  if (transfer.sources) panel.append(links(transfer.sources));
+  return panel;
+}
+
 function render() {
   const followUp = startNew ? null : state.follow_up;
   const originQuestion = followUp?.field === "origin";
@@ -171,6 +216,7 @@ function render() {
   results.replaceChildren();
   results.hidden = !trip;
   if (!trip) return;
+  const stays = trip.stays ?? [trip];
   const heading = el("div", "trip-head");
   const title = el("div");
   const name = el("h2", "", `${trip.destination}, ${trip.country}`);
@@ -178,8 +224,8 @@ function render() {
   const dateLabel = trip.flexible_dates ? "Proposed dates · " : "";
   const duration = `${trip.trip_days} calendar ${trip.trip_days === 1 ? "day" : "days"} · ${trip.days.length} full activity ${trip.days.length === 1 ? "day" : "days"}`;
   const dates = displayWindow.formatRange(dateValue(trip.arrival), dateValue(trip.departure));
-  title.append(name, el("p", "hint", `${dateLabel}${dates} · ${duration}`),
-    el("p", "hint", `${trip.origin ? `From ${trip.origin} · ` : ""}Based at ${trip.base}`));
+  title.append(name, el("p", "hint", `${dateLabel}${dates} · ${duration}`));
+  if (stays.length === 1) title.append(el("p", "hint", `${trip.origin ? `From ${trip.origin} · ` : ""}Based at ${trip.base}`));
   heading.append(title);
   const actions = el("div", "live-links");
   if (state.can_compare) {
@@ -215,28 +261,21 @@ function render() {
     diff.append(rows);
     plan.append(diff);
   }
-  if (trip.origin) plan.append(card(`Arrival from ${trip.origin}`, dateText(trip.arrival)));
-  for (const day of trip.days) plan.append(dayCard(day));
-  for (const transfer of trip.transfers) {
-    const panel = card(transfer.label, dateText(transfer.day));
-    if (transfer.terminal) {
-      panel.append(el("p", "", `Leave the base at ${transfer.leave}. Reach the terminal by ${transfer.terminal}. Departure ${transfer.flight}.`));
-    }
-    panel.append(el("p", "hint", transfer.detail));
-    if (transfer.sources) panel.append(links(transfer.sources));
-    plan.append(panel);
-  }
+  if (trip.origin) plan.append(card(`Arrival in ${stays[0].destination} from ${trip.origin}`, dateText(trip.arrival)));
+  const calendar = [...trip.days, ...trip.transfers].sort((a, b) => (a.date ?? a.day).localeCompare(b.date ?? b.day));
+  for (const item of calendar) plan.append(item.date ? dayCard(item) : transferCard(item));
   const research = el("aside", "live-stack");
-  research.append(hotelsCard(trip), weatherCard(trip), budgetCard(trip));
+  for (const stay of stays) research.append(hotelsCard(stay), weatherCard(stay));
+  research.append(budgetCard(trip));
   const sources = card("Research details", trip.model);
-  sources.append(el("p", "hint", `Checked ${new Date(trip.checked_at).toLocaleString()}. Dates and times use ${trip.timezone}.`), links(trip.sources));
+  sources.append(el("p", "hint", `Checked ${new Date(trip.checked_at).toLocaleString()}. Times are local to each destination.`), links(trip.sources));
   if (trip.alternatives.length) {
     sources.append(el("p", "hint", `Other date windows · ${trip.alternatives.map(([a, b]) => `${dateText(a)} to ${dateText(b)}`).join(" / ")}`));
   }
   research.append(sources);
   grid.append(plan, research);
   results.append(grid);
-  if (state.approved) results.append(repairForm(state.approved));
+  if (state.approved?.days.some((day) => !day.excursion)) results.append(repairForm(state.approved));
 }
 
 function setBusy(value) {
