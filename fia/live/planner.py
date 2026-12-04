@@ -225,7 +225,7 @@ def _matches(stays: tuple[LiveStay, ...], required: tuple[str, ...]) -> tuple[di
     listings = [(index, place) for index, stay in enumerate(stays) for place in (*stay.research.places, *stay.research.excursions)]
     for name in required:
         normalized_name = normalized(name)
-        exact = [(i, p) for i, p in listings if normalized(p.name) == normalized_name]
+        exact = [(i, p) for i, p in listings if any(normalized(item) == normalized_name for item in (p.name, *p.aliases))]
         close = [(i, p) for i, p in listings if len(normalized_name) >= 7 and f" {normalized_name} " in f" {normalized(p.name)} "]
         options = exact or close
         if options and len({p.id for _, p in options}) == 1:

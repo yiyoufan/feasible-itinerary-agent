@@ -14,6 +14,7 @@ from fia.live.research import Destination, Listing, Source, _WIKIVOYAGE, _clean,
 
 _PROMPT = Path(__file__).resolve().parents[1] / "llm" / "prompts" / "visit.md"
 _SEARCH = "https://lite.duckduckgo.com/lite/"
+_WEB_READER = "https://r.jina.ai/"
 _RESULT = re.compile(
     r'''<a\b([^>]*\bclass\s*=\s*["'][^"']*result-link[^"']*["'][^>]*)>(.*?)</a>'''
     r'''|<td\b([^>]*\bclass\s*=\s*["'][^"']*result-snippet[^"']*["'][^>]*)>(.*?)</td>''', re.I | re.S,
@@ -48,7 +49,10 @@ def _values(text: str) -> set[int]:
     if re.search(r"\b(?:half an hour|media hora)\b", text, re.I):
         minutes.add(30)
     text = _CLOCK_DURATION.sub(" ", text)
+    combined_until = 0
     for match in _TIME.finditer(text):
+        if match.start() < combined_until:
+            continue
         trailing = text[match.end():]
         hour = match["unit"].casefold().startswith("h")
         if hour and re.match(r"\s+(?:before|antes)\b", trailing, re.I):
@@ -57,6 +61,7 @@ def _values(text: str) -> set[int]:
         extra = re.match(r"\s+(?:(?:and|y)\s+)?(?:(\d{1,2})\s+(?:minutes?|minutos?)|(?:media|a half)\b)", trailing, re.I) if hour else None
         if extra:
             length += int(extra[1]) if extra[1] else 30
+            combined_until = match.end() + extra.end()
         minutes.add(length)
         if match["low"]:
             minutes.add(round(_number(match["low"]) * (60 if hour else 1)))
@@ -91,14 +96,18 @@ def _search_results(query: str) -> list[tuple[Source, str]]:
     return found[:10]
 
 
+def _public_address(host: str, port: int) -> str:
+    candidates = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    addresses = [candidate[4][0] for candidate in candidates]
+    if not addresses or any(not ipaddress.ip_address(address).is_global for address in addresses):
+        raise ValueError("Expected a public operator website.")
+    return next((item for item in addresses if ":" not in item), addresses[0])
+
+
 class _PublicConnection(HTTPSConnection):
     def connect(self) -> None:
-        candidates = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
-        addresses = [candidate[4][0] for candidate in candidates]
-        if not addresses or any(not ipaddress.ip_address(address).is_global for address in addresses):
-            raise ValueError("Expected a public operator website.")
         # Pin the checked address for this request while retaining TLS hostname verification.
-        address = next((item for item in addresses if ":" not in item), addresses[0])
+        address = _public_address(self.host, self.port)
         with socket.create_connection((address, self.port), self.timeout) as connection:
             self.sock = self._context.wrap_socket(connection, server_hostname=self.host)
 
@@ -148,12 +157,12 @@ def _evidence(city: Destination, listing: Listing) -> tuple[list[Evidence], Sour
         results = _search_results(f"{listing.name} {city.name} {terms}"[:360])
     except (OSError, ValueError, HTTPException):
         results = []
-    name = normalized(listing.name)
+    names = tuple(normalized(value) for value in (listing.name, *listing.aliases) if normalized(value))
     official = _domain(listing.website) if listing.website else ""
     evidence = []
     tour = None
     for source, snippet in results:
-        if name not in normalized(f"{source.label} {snippet}"):
+        if not any(name in normalized(f"{source.label} {snippet}") for name in names):
             continue
         operator = bool(official and _domain(source.url) == official)
         evidence.extend(Evidence(source, line, operator) for line in _duration_lines(snippet)[:2])
@@ -172,13 +181,23 @@ def _evidence(city: Destination, listing: Listing) -> tuple[list[Evidence], Sour
                 evidence.extend(Evidence(source, line, True) for line in texts)
                 break
 
+        if not any(item.operator for item in evidence) and listing.website.startswith("https://"):
+            try:
+                parsed = urlsplit(listing.website)
+                if parsed.hostname and parsed.username is None and parsed.port in (None, 443):
+                    _public_address(parsed.hostname, 443)
+                    readable = _fetch(_WEB_READER + listing.website.split("#", 1)[0], 7).decode("utf-8", "replace")
+                    evidence.extend(Evidence(direct[-1], line, True) for line in _duration_lines(readable)[:4])
+            except (OSError, ValueError, HTTPException):
+                pass
+
     if not evidence:
         try:
             body, _ = _get(_WIKIVOYAGE, {"action": "query", "list": "search", "srsearch": f'"{listing.name}" (hours OR minutes)',
                                         "srlimit": 3, "format": "json"}, timeout=5, retries=0)
             for row in body.get("query", {}).get("search", []):
                 snippet = _clean(row.get("snippet", ""))
-                if name in normalized(f"{row['title']} {snippet}"):
+                if any(name in normalized(f"{row['title']} {snippet}") for name in names):
                     evidence.extend(Evidence(guide_source(row["title"]), line) for line in _duration_lines(snippet))
         except (OSError, ValueError, KeyError, TypeError):
             pass

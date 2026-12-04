@@ -19,11 +19,23 @@ Use the repository's git-ignored `.env` to set `PARLEY_BASE_URL`, `PARLEY_API_KE
 
 If you need to rebuild the repository environment, run `py -m venv .venv` and `.\.venv\Scripts\python.exe -m pip install -r requirements-live.txt`. The live app can also run on Python without OR-Tools using its deterministic scheduler.
 
+On macOS, open the cloned repository folder in VS Code and create a local environment with Python 3.12 or 3.13.
+
+```bash
+python3 -m venv .venv
+./.venv/bin/python -m pip install -r requirements-live.txt
+cp -n .env.example .env
+```
+
+Select `.venv/bin/python` under **Python: Select Interpreter** in VS Code. Set your Parley values in `.env`, then run `./.venv/bin/python -m fia.web --live --port 8001`. Git ignores `.venv` and `.env` so each teammate can create these locally.
+
 Open [http://127.0.0.1:8001](http://127.0.0.1:8001), choose **Try Guadalajara**, and select **Research my trip**. The site parses the travel brief with the configured Parley model. The server dynamically searches Wikivoyage, checks Wikipedia and OpenStreetMap when available, and gets recent route estimates and historical weather. Each proposed visit and stay links to its source. The live mode uses no built-in attraction catalog.
 
 The planner supports up to 14 calendar days including travel. Name the cities in order, or ask to explore a country and the site will select bases from live Wikivoyage city guides. For example, try `14 days in Peru from Boston in March. Include Machu Picchu and local food.` The result reserves a day for each city transfer, with separate hotel dates and local weather for each stay. If the origin is missing, answer with a city, airport, or `local itinerary only` to continue the request. Verify intercity services, arrival times, and prices with the supplier.
 
-Day plans use published visit lengths where the guides provide them and show planning estimates elsewhere. A sourced outing such as Machu Picchu can reserve its full day for transport and timed entry. Open periods show time for rest or nearby activities. Expand **Dinner options** to see sourced restaurants and check their usual opening hours. The budget shows spending limits and the site links to flight, hotel, and rental searches.
+Day plans search for recommended visit lengths at the selected stops. Parley chooses from the retrieved excerpts, and the verifier uses the supported durations and travel allowances to check the schedule. Published durations link to their sources. Other durations appear as provisional. Each local leg shows a distance, a suggested mode, and directions. Metro recommendations use mapped lines with an estimated wait. Excursions can link to tours with transport or to separate rail and shuttle options. Open periods show time for rest and nearby activities. Expand **Dinner options** for sourced restaurants.
+
+Use **Revise this itinerary** on a draft or saved trip to replace a city or country or change a selected activity day. Review the resulting draft and choose **Approve revision** to save it. Use **What changed?** for disruptions such as a delay or a closure.
 
 Save an itinerary and select an activity day to preview a delay or report a closure in **What changed?**. The configured Parley model reads each submitted message before the route and schedule checks. A closure preview removes an upcoming optional stop after those checks and awaits approval. Select **Compare versions** or ask `What changed?` to see the differences between itinerary versions. Trips, clarifications, and previews are kept in memory for that browser session. The public data endpoints are suitable for light prototype traffic.
 

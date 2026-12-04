@@ -79,6 +79,7 @@ class Listing:
     visit_evidence: str | None = None
     access: str | None = None
     tour_source: Source | None = None
+    aliases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -304,6 +305,7 @@ def guide_listings(title: str, text: str) -> list[Listing]:
             outdoor=category == "nature" or bool(re.search(r"\bplaza|park|garden|parque|mirador\b", name, re.I)),
             budget="budget" in heading or "hostel" in name.lower(), airport_code=code[1].upper() if code and category == "airport" else None,
             visit_minutes=visit, duration_source=source if visit else None,
+            aliases=(alt,) if alt and len(alt) <= 100 and category in {"attraction", "nature"} else (),
         ))
     return result
 
@@ -425,6 +427,7 @@ def _map_places(city: Destination, include_nature: bool) -> list[Listing]:
             outdoor=category == "nature" or how == "viewpoint", budget=how in {"hostel", "guest_house"},
             airport_code=tags.get("iata"),
             cuisine=tags.get("cuisine", "").replace(";", ", ").replace("_", " ") or None,
+            aliases=tuple(dict.fromkeys(value for value in (tags.get("name"), tags.get("name:es"), tags.get("name:en")) if value and value != name)),
         ))
     return result
 
@@ -574,11 +577,11 @@ def _location_name(name: str) -> str:
 
 
 def _find_match(listing: Listing, candidates: list[Listing]) -> Listing | None:
-    name = _location_name(listing.name)
+    names = {_location_name(name) for name in (listing.name, *listing.aliases)}
     for item in candidates:
-        other = _location_name(item.name)
+        other = {_location_name(name) for name in (item.name, *item.aliases)}
         alias = listing.airport_code and listing.airport_code == item.airport_code
-        if alias or (name == other and (listing.coordinates is None or item.coordinates is None or distance_km(listing.coordinates, item.coordinates) < 1.0)):
+        if alias or (names & other and (listing.coordinates is None or item.coordinates is None or distance_km(listing.coordinates, item.coordinates) < 1.0)):
             return item
     return None
 
@@ -586,6 +589,9 @@ def _find_match(listing: Listing, candidates: list[Listing]) -> Listing | None:
 def merge_listings(guides: list[Listing], mapped: list[Listing], articles: list[Listing]) -> list[Listing]:
     result = []
     for entry in guides:
+        prior = _find_match(entry, result)
+        if prior is not None and prior.coordinates is not None:
+            continue
         point = _find_match(entry, mapped)
         article = _find_match(entry, articles) if entry.category == "attraction" else None
         sources = tuple(dict.fromkeys((*entry.sources, *(point.sources if point else ()), *(article.sources if article else ()))))
@@ -595,6 +601,7 @@ def merge_listings(guides: list[Listing], mapped: list[Listing], articles: list[
             website=(point.website if point else None) or entry.website,
             mapped_hours=point.mapped_hours if point else None,
             cuisine=(point.cuisine if point else None) or entry.cuisine,
+            aliases=tuple(dict.fromkeys((*entry.aliases, *((point.name, *point.aliases) if point else ())))),
         ))
 
     for entry in mapped:
