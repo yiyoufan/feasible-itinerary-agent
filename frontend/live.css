@@ -24,6 +24,11 @@
 .live-links { display: flex; flex-wrap: wrap; gap: .2rem .75rem; margin-top: .15rem; }
 .live-site a { color: #1c604f; text-underline-offset: .15em; }
 .live-links a { font-size: .875rem; }
+.live-journey { color: var(--muted); font-size: .875rem; }
+.live-journey .live-links { margin-top: .25rem; }
+.live-revision { margin-bottom: 1rem; }
+.live-revision form { grid-template-columns: minmax(9rem, .5fr) minmax(0, 1fr) auto; align-items: end; }
+.live-revision select { width: 100%; min-width: 0; padding: .6rem .7rem; font: inherit; border: 1px solid #a8bab4; border-radius: .55rem; background: #fbfdfc; }
 .live-dinner { border-top: 1px solid var(--edge); padding-top: .65rem; }
 .live-dinner summary { cursor: pointer; font-weight: 600; }
 .live-dinner[open] > summary { margin-bottom: .35rem; }
@@ -39,6 +44,6 @@
   .live-intro > div { padding-top: 0; }
 }
 @media (max-width: 36rem) {
-  .live-stop, .live-repair form { grid-template-columns: minmax(0, 1fr); }
+  .live-stop, .live-repair form, .live-revision form { grid-template-columns: minmax(0, 1fr); }
   .live-card-header .hint { text-align: left; }
 }

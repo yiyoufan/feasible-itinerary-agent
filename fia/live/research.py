@@ -53,6 +53,7 @@ class Destination:
     longitude: float
     timezone: str
     source: Source
+    country_code: str = ""
 
     @property
     def coordinates(self) -> tuple[float, float]:
@@ -75,6 +76,16 @@ class Listing:
     visit_minutes: int | None = None
     duration_source: Source | None = None
     cuisine: str | None = None
+    visit_evidence: str | None = None
+    access: str | None = None
+    tour_source: Source | None = None
+
+
+@dataclass(frozen=True)
+class MetroLine:
+    name: str
+    stops: tuple[tuple[str, tuple[float, float]], ...]
+    source: Source
 
 
 @dataclass(frozen=True)
@@ -90,6 +101,7 @@ class Research:
     gaps: tuple[str, ...]
     dining: tuple[Listing, ...] = ()
     excursions: tuple[Listing, ...] = ()
+    metro: tuple[MetroLine, ...] = ()
 
 
 def public_url(value: object) -> str | None:
@@ -164,6 +176,7 @@ def _destination(request: TripRequest) -> Destination:
         return Destination(
             city["name"], city.get("country", request.country_code), float(city["latitude"]),
             float(city["longitude"]), city.get("timezone", "UTC"), Source("Open-Meteo geocoding", url),
+            city.get("country_code") or request.country_code,
         )
     except RequestError:
         raise
@@ -327,10 +340,16 @@ def _excursion_listings(title: str, text: str, required: tuple[str, ...]) -> lis
         admission = access + guide_section(detail, "fees and permits")
         official = re.search(r"\[(https?://\S+?)\s+[^\]\n]*\bofficial\b[^\]\n]*\]", admission, re.I)
         visit = _visit_minutes(guide_section(detail, "see"))
+        coords = re.search(r"\{\{\s*geo\s*\|\s*(-?[\d.]+)\s*\|\s*(-?[\d.]+)", detail, re.I)
+        access = None
+        if re.search(r"only ways? .*? are by train or on foot|no roads (?:go|lead)|by rail (?:or|from)", _clean(admission), re.I):
+            access = "rail"
+        elif re.search(r"(?:only|must)\s+(?:enter|visit|go|travel)\s+with a (?:local |licensed )?guide|guided tours? (?:are|is) (?:mandatory|required)", _clean(admission), re.I):
+            access = "guide"
         result.append(Listing(
-            "excursion:" + normalized(page), page, "excursion", None, (guide_source(title), source),
+            "excursion:" + normalized(page), page, "excursion", _coords(*coords.groups()) if coords else None, (guide_source(title), source),
             public_url(official[1]) if official else None, outdoor=True,
-            visit_minutes=visit, duration_source=source if visit else None,
+            visit_minutes=visit, duration_source=source if visit else None, access=access,
         ))
         if not requested or normalized(page) in requested:
             break
@@ -593,38 +612,6 @@ def merge_listings(guides: list[Listing], mapped: list[Listing], articles: list[
     return list(unique.values())
 
 
-def _lookup_visit_time(place: Listing) -> Listing:
-    name = place.name.replace('"', "")
-    query = f'"{name}" (hours OR minutes)'
-    body, _ = _get(_WIKIVOYAGE, {
-        "action": "query", "list": "search", "srsearch": query, "srlimit": 3, "format": "json",
-    }, timeout=6, retries=0)
-    for result in body.get("query", {}).get("search", []):
-        snippet = result.get("snippet", "")
-        if normalized(place.name) not in normalized(_clean(snippet) + " " + result["title"]):
-            continue
-        minutes = _visit_minutes(snippet)
-        if minutes:
-            return replace(place, visit_minutes=minutes, duration_source=guide_source(result["title"]))
-    return place
-
-
-def _check_visit_times(venues: list[Listing], required: tuple[str, ...]) -> list[Listing]:
-    candidates = sorted(
-        (p for p in venues if p.category in {"attraction", "nature"} and p.visit_minutes is None),
-        key=lambda p: (not any(normalized(name) in normalized(p.name) for name in required), -len(p.sources)),
-    )[:3]
-    checked = {}
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        tasks = [(place.id, pool.submit(_lookup_visit_time, place)) for place in candidates]
-        for key, task in tasks:
-            try:
-                checked[key] = task.result()
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
-    return [checked.get(place.id, place) for place in venues]
-
-
 def _history(city: Destination, month: int, today: date) -> tuple[dict, Source]:
     last_year = today.year - 1
     params = {
@@ -670,6 +657,38 @@ def _map_places_with_fallback(city: Destination, include_nature: bool, gaps: lis
         places = _photon_map_places(city, include_nature)
         gaps.append("Overpass was unavailable, so OpenStreetMap places came from Photon without opening hours.")
         return places
+
+
+def _metro_lines(city: Destination) -> tuple[MetroLine, ...]:
+    center = f"{city.latitude:.5f},{city.longitude:.5f}"
+    query = ('[out:json][timeout:5];'
+             f'relation(around:9000,{center})["type"="route"]["route"~"^(subway|light_rail|monorail)$"]->.routes;'
+             '.routes out body 36;node(r.routes);out body 950;')
+    elements = _overpass(query, timeout=6).get("elements", [])
+    nodes = {item["id"]: item for item in elements if item.get("type") == "node" and "id" in item}
+    lines = []
+    for item in elements:
+        if item.get("type") != "relation" or "id" not in item:
+            continue
+        tags = item.get("tags", {})
+        if tags.get("state") in {"proposed", "construction"} or tags.get("disused") == "yes":
+            continue
+        stops = []
+        for member in item.get("members", []):
+            if member.get("type") != "node" or member.get("role") not in {"stop", "stop_entry_only", "stop_exit_only", "platform"}:
+                continue
+            node = nodes.get(member.get("ref"), {})
+            point = _coords(node.get("lat"), node.get("lon"))
+            name = node.get("tags", {}).get("name")
+            if point and name and (not stops or distance_km(point, stops[-1][1]) > 0.06):
+                # Entry-only and exit-only boardings need a timetable-aware router.
+                if member.get("role") in {"stop_entry_only", "stop_exit_only"}:
+                    continue
+                stops.append((name, point))
+        if len(stops) >= 2:
+            label = tags.get("ref") or tags.get("name") or "Mapped rail line"
+            lines.append(MetroLine(label, tuple(stops), Source("OpenStreetMap metro route", f'https://www.openstreetmap.org/relation/{item["id"]}')))
+    return tuple(lines)
 
 
 def research_trip(request: TripRequest, start: date, end: date, today: date) -> Research:
@@ -722,7 +741,6 @@ def research_trip(request: TripRequest, start: date, end: date, today: date) -> 
         except (OSError, ValueError, TypeError):
             gaps.append("The independent dinner lookup was unavailable.")
     venues = _corroborate(city, venues, request)
-    venues = _check_visit_times(venues, request.must_do)
     airports = [p for p in venues if p.category == "airport" and p.airport_code and p.coordinates]
     if request.origin and not airports:
         try:
@@ -732,12 +750,25 @@ def research_trip(request: TripRequest, start: date, end: date, today: date) -> 
         if airport:
             airports.append(airport)
     airports.sort(key=lambda p: ("international" not in p.name.lower() and "internacional" not in p.name.lower(), distance_km(city.coordinates, p.coordinates)))
+    transit = tuple(p for p in venues if p.category == "transit")
+    metro = ()
+    if len(transit) >= 2:
+        try:
+            metro = _metro_lines(city)
+        except (OSError, ValueError, KeyError, TypeError):
+            gaps.append("Mapped metro lines could not be checked. Transit directions are still available for comparison.")
     return Research(
         city, tuple(p for p in venues if p.category in {"attraction", "nature"}),
         tuple(p for p in venues if p.category == "hotel"), airports[0] if airports else None,
-        tuple(p for p in venues if p.category == "transit"), weather, forecast, tuple(sources), tuple(gaps),
-        tuple(p for p in venues if p.category == "dining"), excursions,
+        transit, weather, forecast, tuple(sources), tuple(gaps),
+        tuple(p for p in venues if p.category == "dining"), excursions, metro,
     )
+
+
+class RouteTimes(dict):
+    def __init__(self, minutes: dict[str, dict[str, int]], kilometers: dict[str, dict[str, float]] | None = None) -> None:
+        super().__init__(minutes)
+        self.kilometers = kilometers or {}
 
 
 def route_matrix(points: dict[str, tuple[float, float]], *, driving: bool) -> tuple[dict[str, dict[str, int]], Source | None]:
@@ -752,14 +783,25 @@ def route_matrix(points: dict[str, tuple[float, float]], *, driving: bool) -> tu
             if wait > 0:
                 time.sleep(wait)
             _LAST_ROUTE = time.monotonic()
-            body, url = _get(endpoint, {"annotations": "duration"}, timeout=12)
+            try:
+                body, url = _get(endpoint, {"annotations": "duration,distance"}, timeout=12)
+            except HTTPError as error:
+                if error.code != 400:
+                    raise
+                body, url = _get(endpoint, {"annotations": "duration"}, timeout=12)
         rows = body["durations"]
         if len(rows) != len(ids) or any(len(row) != len(ids) for row in rows):
             raise ValueError("Incomplete route matrix")
-        return {
+        minutes = {
             place_id: {other: math.ceil(seconds / 60) if seconds is not None else 24 * 60 for other, seconds in zip(ids, row, strict=True)}
             for place_id, row in zip(ids, rows, strict=True)
-        }, Source(f"OSRM {profile} routes · OpenStreetMap", url)
+        }
+        distances = body.get("distances")
+        kilometers = None
+        if isinstance(distances, list) and len(distances) == len(ids) and all(len(row) == len(ids) for row in distances):
+            kilometers = {place_id: {other: meters / 1000 for other, meters in zip(ids, row, strict=True) if meters is not None}
+                          for place_id, row in zip(ids, distances, strict=True)}
+        return RouteTimes(minutes, kilometers), Source(f"OSRM {profile} routes · OpenStreetMap", url)
     except (OSError, ValueError, KeyError, TypeError):
         speed = 32 if driving else 4
         return {

@@ -212,6 +212,7 @@ class LivePlanningTests(unittest.TestCase):
         with (
             patch("fia.live.intake.chat_completion", side_effect=completion) as model,
             patch("fia.live.planner.research_trip", return_value=research) as providers,
+            patch("fia.live.planner.research_visits", return_value={}),
             patch("fia.live.planner.route_matrix", side_effect=routes),
             patch.object(DemoHandler, "log_message"),
             DemoServer(0, live_settings=settings) as server,

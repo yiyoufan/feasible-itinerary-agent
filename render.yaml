@@ -1,0 +1,24 @@
+# Render Blueprint: deploys the live planner as a public website.
+# Render -> New -> Blueprint -> pick this repo. See docs/DEPLOY.md.
+services:
+  - type: web
+    name: feasible-itinerary-agent       # becomes https://feasible-itinerary-agent.onrender.com if the name is free
+    runtime: python
+    plan: free
+    region: virginia                     # closest to Boston; also oregon, ohio, frankfurt, singapore
+    buildCommand: pip install -r requirements-live.txt
+    startCommand: python -m fia.web --live   # listens on 0.0.0.0:$PORT and answers to RENDER_EXTERNAL_HOSTNAME
+    healthCheckPath: /healthz
+    envVars:
+      # Secrets: Render asks for these once, in the dashboard. They never go in the repo.
+      - key: PARLEY_BASE_URL
+        sync: false
+      - key: PARLEY_API_KEY
+        sync: false
+      - key: PARLEY_MODEL
+        sync: false
+      # Usage limits for model-backed requests (plan and repair). Edit in the dashboard any time.
+      - key: FIA_LIMIT_PER_HOUR
+        value: "20"
+      - key: FIA_LIMIT_PER_DAY
+        value: "200"

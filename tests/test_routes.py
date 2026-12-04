@@ -90,7 +90,11 @@ class RouteTests(unittest.TestCase):
         def routes(points, *, driving):
             return {origin: {other: 10 if origin != other else 0 for other in points} for origin in points}, source
 
-        with (patch("fia.live.planner.research_trip", side_effect=providers), patch("fia.live.planner.route_matrix", side_effect=routes)):
+        with (
+            patch("fia.live.planner.research_trip", side_effect=providers),
+            patch("fia.live.planner.route_matrix", side_effect=routes),
+            patch("fia.live.planner.research_visits", return_value={}),
+        ):
             trip = result_payload(plan_live(brief, SETTINGS, TODAY))
         self.assertEqual(trip["trip_days"], 14)
         transfer = next(item for item in trip["transfers"] if item.get("kind") == "intercity")

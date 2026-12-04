@@ -62,18 +62,29 @@ function dayCard(day) {
     panel.append(el("h3", "", excursion.name),
       el("p", "hint", `Keep the day for the visit and round-trip transport.${duration} Check timed entry and both directions of travel.`),
       locationLinks(excursion), links([excursion.duration_source, {label: "Check tickets and transportation", url: excursion.booking}].filter(Boolean)));
+    if (excursion.transport) {
+      const distance = excursion.distance_km == null ? "" : ` · ${excursion.distance_km} km straight-line from your stay`;
+      panel.append(el("p", "", `${excursion.transport.mode}${distance}`), el("p", "hint", excursion.transport.detail), links(excursion.transport.options));
+    }
+    if (excursion.visit_evidence) panel.append(el("p", "hint", `“${excursion.visit_evidence}”`));
     return panel;
   }
   const visits = el("ol", "live-rows");
-  const blocks = [...day.stops, ...(day.free_time ?? [])].sort((a, b) => a.start.localeCompare(b.start));
+  const blocks = [...day.stops, ...(day.free_time ?? []), ...(day.legs ?? [])].sort((a, b) => a.start.localeCompare(b.start));
   for (const block of blocks) {
+    if (block.options && block.mode) {
+      visits.append(journeyRow(block));
+      continue;
+    }
     const row = el("li", "live-stop");
     row.append(el("time", "stop-time", `${block.start}–${block.end}`));
     const content = el("div");
     if (block.name) {
-      const detail = block.visit_minutes ? `${block.visit_minutes} min${block.duration_source ? "" : " estimated"} · ${block.hours}` : block.hours;
+      const detail = block.visit_minutes ? `${block.visit_minutes} min${block.duration_source ? " · Published visit length" : " · Provisional visit length"} · ${block.hours}` : block.hours;
       content.append(el("h3", "", block.name), el("p", "hint", detail), locationLinks(block));
+      if (block.visit_evidence) content.append(el("p", "hint", `“${block.visit_evidence}”`));
       if (block.duration_source) content.append(links([{label: "Visit length source", url: block.duration_source.url}]));
+      if (block.tour_source) content.append(links([{label: "Compare a tour with pickup", url: block.tour_source.url}]));
       if (block.required) content.append(el("span", "stop-tag", "Must-do"));
     } else {
       content.append(el("h3", "", block.label));
@@ -87,6 +98,18 @@ function dayCard(day) {
   if (day.route_source) panel.append(links([day.route_source]));
   if (day.evening) panel.append(dinnerOptions(day.evening));
   return panel;
+}
+
+function journeyRow(leg) {
+  const row = el("li", "live-stop live-journey");
+  const kind = leg.distance_kind === "route" ? "" : ` ${leg.distance_kind}`;
+  const summary = `${leg.mode} · ${leg.distance_km} km${kind} · ${leg.minutes} min + ${leg.allow_minutes - leg.minutes} min buffer`;
+  const content = el("div");
+  content.append(el("p", "", summary), el("p", "hint", `${leg.from} → ${leg.to}`));
+  if (leg.detail) content.append(el("p", "hint", leg.detail));
+  content.append(links([...leg.options, leg.source].filter(Boolean)));
+  row.append(el("time", "stop-time", `${leg.start}–${leg.end}`), content);
+  return row;
 }
 
 function dinnerOptions(evening) {
@@ -204,6 +227,47 @@ function transferCard(transfer) {
   return panel;
 }
 
+function revisionForm(trip) {
+  const panel = card("Revise this itinerary");
+  panel.classList.add("live-revision");
+  const form = el("form");
+  const scope = el("div", "field");
+  const scopeLabel = el("label", "", "Apply to");
+  scopeLabel.htmlFor = "revision-date";
+  const dates = el("select");
+  dates.id = "revision-date";
+  const all = el("option", "", "Whole itinerary");
+  all.value = "";
+  dates.append(all);
+  for (const day of trip.days) {
+    const number = Math.round((dateValue(day.date) - dateValue(trip.arrival)) / 86400000) + 1;
+    const choice = el("option", "", `Day ${number} · ${dateText(day.date)} · ${day.city || trip.destination}`);
+    choice.value = day.date;
+    dates.append(choice);
+  }
+  scope.append(scopeLabel, dates);
+  const field = el("div", "field");
+  const label = el("label", "", "What would you like to change?");
+  label.htmlFor = "revision-message";
+  const input = el("textarea");
+  input.id = "revision-message";
+  input.rows = 2;
+  input.maxLength = 2000;
+  input.required = true;
+  input.placeholder = "Replace Medellín with Cartagena, or make day 3 a nature day.";
+  field.append(label, input);
+  const preview = el("button", "button button-primary", "Preview revision");
+  preview.type = "submit";
+  preview.dataset.liveAction = "";
+  form.append(scope, field, preview);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    send("/api/revise", {message: input.value, date: dates.value, version_id: state.version_id}, "Researching and verifying the revision…");
+  });
+  panel.append(form);
+  return panel;
+}
+
 function render() {
   const followUp = startNew ? null : state.follow_up;
   const originQuestion = followUp?.field === "origin";
@@ -236,7 +300,8 @@ function render() {
     actions.append(compare);
   }
   if (draft) {
-    const approve = el("button", "button button-primary", trip.changes.length ? "Approve repair" : "Save itinerary");
+    const label = draft.kind === "revision" ? "Approve revision" : trip.changes.length ? "Approve repair" : "Save itinerary";
+    const approve = el("button", "button button-primary", label);
     approve.type = "button";
     approve.dataset.liveAction = "";
     approve.addEventListener("click", () => send("/api/approve", {draft_id: draft.id}, "Saving itinerary…"));
@@ -244,6 +309,7 @@ function render() {
   }
   if (actions.childElementCount) heading.append(actions);
   results.append(heading);
+  results.append(revisionForm(trip));
   if (trip.warnings.length) {
     const panel = card("Checks still needed");
     panel.classList.add("live-issues");
@@ -319,6 +385,13 @@ async function send(path, body, pending) {
     if (data.question) {
       brief.value = "";
       brief.focus();
+    }
+    if (path === "/api/revise") {
+      if (!response.ok && byId("revision-message")) {
+        byId("revision-message").value = body.message;
+        byId("revision-date").value = body.date;
+      }
+      if (!feedback.hidden) feedback.focus();
     }
   } catch {
     showMessage("The server could not complete this request. Check the terminal and try again.", true);

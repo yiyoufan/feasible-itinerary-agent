@@ -51,7 +51,7 @@ def _same_place(left: RoutePlace, right: RoutePlace) -> bool:
     )
 
 
-def discover_route(request: TripRequest, settings: ParleySettings) -> tuple[tuple[RoutePlace, ...], tuple[Source, ...]]:
+def discover_route(request: TripRequest, settings: ParleySettings, *, country_bases: int | None = None) -> tuple[tuple[RoutePlace, ...], tuple[Source, ...]]:
     explicit = request.cities or (() if request.countries else (RoutePlace(request.city, request.country_code),))
     route = list(explicit)
     sources = []
@@ -62,7 +62,7 @@ def discover_route(request: TripRequest, settings: ParleySettings) -> tuple[tupl
         needs = []
         for country in request.countries:
             supplied = sum(city.country_code == country.country_code for city in explicit)
-            count = 2 if len(request.countries) == 1 and total_days >= 7 else 1
+            count = country_bases if country_bases is not None else (2 if len(request.countries) == 1 and total_days >= 7 else 1)
             if supplied < count:
                 needs.append((country, count - supplied, supplied))
         with ThreadPoolExecutor(max_workers=3) as pool:
