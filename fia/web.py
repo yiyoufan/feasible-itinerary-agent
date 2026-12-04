@@ -110,6 +110,7 @@ class WebSession:
         self.previous_live: LiveTrip | None = None
         self.pending_messages: tuple[str, ...] = ()
         self.follow_up: dict[str, str] | None = None
+        self.previous_result_only = False
         self.lock = Lock()
 
     def version_id(self) -> str | None:
@@ -126,6 +127,7 @@ class WebSession:
             "draft": {"id": draft.id, "kind": draft.kind, "trip": result_payload(draft.trip)} if draft else None,
             "version_id": self.version_id(),
             "follow_up": self.follow_up,
+            "previous_result_only": self.previous_result_only,
             "can_compare": bool(draft.baseline if draft else self.previous_live),
         }
 
@@ -243,7 +245,7 @@ class DemoHandler(BaseHTTPRequestHandler):
         if not self._allowed_host():
             return
         path = self.path.partition("?")[0]
-        if path not in POST_PATHS:
+        if path not in POST_PATHS and not (self.server.live_settings is not None and path == "/api/resume"):
             self._json(HTTPStatus.NOT_FOUND, {"message": "Action not found."})
             return
         origin = self.headers.get("Origin")
@@ -371,6 +373,15 @@ class DemoHandler(BaseHTTPRequestHandler):
     def _act_live(self, path: str, payload: dict, session: WebSession) -> tuple[HTTPStatus, dict]:
         try:
             settings = self.server.live_settings
+            if path == "/api/resume":
+                if not session.previous_result_only or _text(payload, "version_id") != session.version_id():
+                    raise ApprovalError("This previous result is no longer available. Refresh the itinerary and try again.")
+                session.previous_result_only = False
+                session.pending_messages = ()
+                session.follow_up = None
+                return HTTPStatus.OK, {"message": "You are back to the previous itinerary."}
+            if session.previous_result_only and path != "/api/plan":
+                raise ApprovalError("Return to the previous itinerary before changing or saving it.")
             if path == "/api/plan":
                 message = _text(payload, "message").strip()
                 earlier = () if payload.get("new_trip") is True else session.pending_messages
@@ -385,6 +396,7 @@ class DemoHandler(BaseHTTPRequestHandler):
                 if review is not None:
                     return HTTPStatus.OK, _review_response(review, comparison)
 
+                session.previous_result_only = session.version_id() is not None
                 try:
                     request = decode_brief(reply, "\n".join((*earlier, message)), today)
                 except TripClarification as question:
@@ -401,6 +413,7 @@ class DemoHandler(BaseHTTPRequestHandler):
                 session.draft_live = LiveDraft(token_urlsafe(18), trip, baseline, "plan")
                 session.pending_messages = ()
                 session.follow_up = None
+                session.previous_result_only = False
                 return HTTPStatus.OK, {}
             if path == "/api/repair":
                 selected_day = payload.get("day")
@@ -427,6 +440,8 @@ class DemoHandler(BaseHTTPRequestHandler):
             session.draft_live = None
             return HTTPStatus.OK, {"message": "Trip saved in this session."}
         except RequestError as error:
+            if path == "/api/plan" and session.version_id() is not None:
+                session.previous_result_only = True
             status = HTTPStatus.CONFLICT if isinstance(error, ApprovalError) else HTTPStatus.UNPROCESSABLE_ENTITY
             return status, {"message": str(error), "violations": [asdict(v) for v in error.violations]}
 
