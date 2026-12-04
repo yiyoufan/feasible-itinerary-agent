@@ -1,3 +1,4 @@
+import math
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -80,6 +81,9 @@ _DAY_TOKEN = r"(?:Mon(?:day)?|Tue(?:s(?:day)?)?|Wed(?:nesday)?|Thu(?:rs(?:day)?)
 _CLOCK = r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?"
 _RULE = re.compile(rf"^(?:(Daily|{_DAY_TOKEN}(?:\s*-\s*{_DAY_TOKEN})?)\s+)?{_CLOCK}\s*-\s*{_CLOCK}$", re.I)
 _DAY_BOUNDS = Interval(9 * 60, 18 * 60)
+_LUNCH_BREAK = Interval(12 * 60 + 30, 13 * 60 + 30)
+_LUNCH_MEAL_MINUTES = 40
+_LUNCH_BUFFER_MINUTES = 5
 
 
 def _minutes(hour: str, minute: str | None, period: str | None) -> int | None:
@@ -196,6 +200,7 @@ def _day_trip(day: date, label: str, candidates: tuple[Listing, ...], required: 
     data = TripData(
         research.destination.name, research.destination.timezone, {day: bounds}, place_records, "base", travel,
         {day: rainy}, DemoClock(day, bounds.start), "", "", "",
+        breaks={} if excursion else {day: (_LUNCH_BREAK,)},
     )
     if excursion:
         return LiveDay(day, label, "Excursion", data, VerifiedPlan(Plan(()), frozenset()), {}, {}, None, "", (), stay_index, excursion)
@@ -384,6 +389,46 @@ def _intercity(from_stay: LiveStay, to_stay: LiveStay, mode: str | None) -> dict
     }
 
 
+def rental_offers(request: TripRequest, stays: tuple[LiveStay, ...], days: tuple[LiveDay, ...]) -> tuple[dict, ...]:
+    offers = []
+    for index, stay in enumerate(stays):
+        driving = sorted((day for day in days if day.stay_index == index and day.mode == "Drive" and day.plan.plan.stops),
+                         key=lambda day: day.date)
+        if not driving:
+            continue
+        first, last = driving[0], driving[-1]
+        stop = first.plan.plan.stops[0]
+        ready = clock_time(first.data.latest_departure(first.date, stop.start, first.data.transfer_time(first.data.origin_id, stop.place_id)))
+        return_airport = request.airport_car_return and index == len(stays) - 1
+        airport = stay.research.airport
+        destination = stay.research.destination.name
+        dropoff = airport.name if return_airport and airport else f"{destination} airport" if return_airport else destination
+        return_day = stay.dates.checkout if return_airport else last.date
+        cost = f" Recheck the ${request.rental_total_usd:g} cap for these dates." if request.rental_total_usd is not None else ""
+        offers.append({
+            "kind": "rental", "pickup": first.date.isoformat(), "return": return_day.isoformat(), "ready_by": ready,
+            "airport_return": return_airport, "label": "Compare rental cars",
+            "url": _search(f"car rental {destination} pickup {first.date} before {ready} return {dropoff} {return_day}"),
+            "status": f"Pick up by {ready} on {first.date}; return on {return_day}. Confirm pickup hours and total price.{cost}",
+        })
+    return tuple(offers)
+
+
+def _refresh_rental_offers(trip: LiveTrip) -> LiveTrip:
+    rentals = rental_offers(trip.request, trip.stays, trip.days)
+    had_airport_return = any(offer.get("airport_return") for offer in trip.offers)
+    airport_return = any(offer["airport_return"] for offer in rentals)
+    transfers = trip.transfers
+    if had_airport_return != airport_return:
+        stay = trip.stays[-1]
+        request = replace(trip.request, rental_car=airport_return)
+        transfers = tuple(item for item in transfers if item.get("kind") == "intercity") + _anchor(
+            request, trip.dates, stay.research, stay.base,
+        )
+    offers = tuple(offer for offer in trip.offers if offer.get("kind") != "rental") + rentals
+    return replace(trip, offers=offers, transfers=transfers)
+
+
 def make_plan(request: TripRequest, dates: TripDates, research: Research | tuple[Research, ...], model: str,
               route_sources: tuple[Source, ...] = ()) -> LiveTrip:
     areas = (research,) if isinstance(research, Research) else research
@@ -430,19 +475,10 @@ def make_plan(request: TripRequest, dates: TripDates, research: Research | tuple
                 offers.append({"label": f"Compare flights from {origin} to {destination}",
                                "url": _search(f"flights {origin} to {destination} {day}"),
                                "status": "Compare arrival times, connections, and total fares"})
-    if request.rental_car:
-        driving = next((day for day in days if day.mode == "Drive"), None)
-        rental_stay = stays[driving.stay_index] if driving else first
-        name = rental_stay.research.destination.name
-        airport = rental_stay.research.airport
-        pickup = driving.date if driving else rental_stay.dates.checkin
-        return_day = rental_stay.dates.checkout if request.airport_car_return else pickup
-        destination = (airport.name if airport else f"{name} airport") if request.airport_car_return else name
-        offers.append({"label": "Compare rental cars", "url": _search(
-            f"car rental {name} pickup {pickup.isoformat()} return {destination} {return_day.isoformat()}"
-        ), "status": "Confirm taxes, insurance, hours and drop-off fees"})
+    rentals = rental_offers(request, stays, tuple(days))
+    offers.extend(rentals)
     transfers = tuple(_intercity(current, following, request.intercity_mode) for current, following in zip(stays, stays[1:]))
-    anchor_request = replace(request, airport_car_return=request.airport_car_return and (not request.rental_car or rental_stay == last))
+    anchor_request = replace(request, rental_car=any(offer["airport_return"] for offer in rentals))
     return LiveTrip(
         request, dates, stays, tuple(days), transfers + _anchor(anchor_request, dates, last.research, last.base), tuple(offers),
         tuple(warnings), datetime.now().astimezone().isoformat(timespec="seconds"), model, route_sources=route_sources,
@@ -464,7 +500,7 @@ def enrich_visits(trip: LiveTrip, settings: ParleySettings, only_days: frozenset
                 visits[visit_key(stay, place)] = stay.research.destination, place
     checked = {key: place for key, place in research_visits(visits, settings).items() if place != visits[key][1]}
     if not checked:
-        return trip
+        return _refresh_rental_offers(trip)
 
     stays = tuple(replace(stay, research=replace(
         stay.research,
@@ -495,7 +531,7 @@ def enrich_visits(trip: LiveTrip, settings: ParleySettings, only_days: frozenset
         if trimmed:
             updated = replace(updated, warnings=(*updated.warnings, f"Visit lengths and opening windows left out {', '.join(trimmed)}."))
         days.append(updated)
-    return replace(trip, stays=stays, days=tuple(days))
+    return _refresh_rental_offers(replace(trip, stays=stays, days=tuple(days)))
 
 
 def plan_live(request: str | TripRequest, settings: ParleySettings, today: date | None = None) -> LiveTrip:
@@ -638,7 +674,22 @@ def repair_live(
                         journeys=journeys, warnings=tuple(dict.fromkeys(warnings)))
     days = tuple(refreshed if item.date == day else item for item in trip.days)
     stays = tuple(replace(item, research=research) if index == current.stay_index else item for index, item in enumerate(trip.stays))
-    return replace(trip, days=days, stays=stays, changes=changes, checked_at=datetime.now().astimezone().isoformat(timespec="seconds"))
+    return _refresh_rental_offers(replace(trip, days=days, stays=stays, changes=changes,
+                                         checked_at=datetime.now().astimezone().isoformat(timespec="seconds")))
+
+
+def rental_change_facts(before: LiveTrip, after: LiveTrip) -> list[str]:
+    def window(trip: LiveTrip) -> str:
+        return "; ".join(f"pickup {offer['pickup']} by {offer['ready_by']}, return {offer['return']}"
+                         for offer in trip.offers if offer.get("kind") == "rental")
+
+    old, new = window(before), window(after)
+    if old == new:
+        return []
+    facts = [f"Rental window changed from {old or 'no rental driving'} to {new or 'no rental driving'}."]
+    if new and after.request.rental_total_usd is not None:
+        facts.append(f"Recheck the ${after.request.rental_total_usd:g} rental cap for the revised dates.")
+    return facts
 
 
 def compare_trips(before: LiveTrip | None, after: LiveTrip | None) -> list[str]:
@@ -670,6 +721,8 @@ def compare_trips(before: LiveTrip | None, after: LiveTrip | None) -> list[str]:
                 old = f"${old:g}" if old is not None else "no stated cap"
                 new = f"${new:g}" if new is not None else "no stated cap"
             facts.append(f"{label} changed from {old} to {new}.")
+
+    facts.extend(rental_change_facts(before, after))
 
     def visits(trip: LiveTrip) -> dict[tuple[str, str], tuple[str, Stop]]:
         return {(day.data.city, stop.place_id): (day.entries[stop.place_id].name, stop)
@@ -770,17 +823,63 @@ def _evening(day: LiveDay, stay: LiveStay) -> dict:
     }
 
 
-def _free_time(day: LiveDay, stay: LiveStay) -> list[dict]:
+def _lunch_break(day: LiveDay, stay: LiveStay, pause: Interval, legs: list[dict]) -> dict:
+    last_leg = next((leg for leg in reversed(legs) if leg["end"] <= clock_time(pause.start)), None)
+    anchor = day.entries.get(last_leg["to_id"]) if last_leg else None
+    name, point = (anchor.name, anchor.coordinates) if anchor else (stay.base_name, stay.base)
+    lunch = {"start": clock_time(pause.start), "end": clock_time(pause.end), "label": "Lunch break", "kind": "lunch",
+             "search": _search(f"lunch restaurants near {name} {stay.research.destination.name}")}
+    scheduled_ids = {stop.place_id for stop in day.plan.plan.stops}
+    candidates = []
+    for restaurant in stay.research.dining:
+        if not restaurant.coordinates or not restaurant.sources or restaurant.id in scheduled_ids:
+            continue
+        distance = distance_km(point, restaurant.coordinates)
+        # Keep the round trip within the break using the same walking estimate as the routing fallback.
+        walk = math.ceil(distance * 1.45 * 60 / 4)
+        latest = pause.end - walk - _LUNCH_MEAL_MINUTES - _LUNCH_BUFFER_MINUTES
+        if pause.start + walk > latest:
+            continue
+        windows, note = _listing_hours(restaurant, day.date, pause)
+        if "unconfirmed" in note:
+            continue
+        times = [max(window.start, pause.start + walk) for window in windows
+                 if max(window.start, pause.start + walk) <= latest
+                 and max(window.start, pause.start + walk) + _LUNCH_MEAL_MINUTES <= window.end]
+        if times:
+            candidates.append((walk, min(times), distance, restaurant, note))
+    if candidates:
+        walk, meal, _, restaurant, note = min(candidates, key=lambda option: (*option[:3], option[3].name.casefold()))
+        lunch["restaurant"] = {**_listing_payload(restaurant), "cuisine": restaurant.cuisine, "walk_minutes": walk,
+                               "meal_start": clock_time(meal), "meal_end": clock_time(meal + _LUNCH_MEAL_MINUTES),
+                               "hours": note, "directions": directions(point, restaurant.coordinates, "walking")}
+    return lunch
+
+
+def _free_time(day: LiveDay, stay: LiveStay, legs: list[dict]) -> list[dict]:
     blocks = []
+    pauses = day.data.breaks.get(day.date, ())
+    for pause in pauses:
+        blocks.append(_lunch_break(day, stay, pause, legs))
     after, previous = _DAY_BOUNDS.start, day.data.origin_id
     for stop in day.plan.plan.stops:
-        end = stop.start - day.data.transfer_time(previous, stop.place_id)
+        end = day.data.latest_departure(day.date, stop.start, day.data.transfer_time(previous, stop.place_id))
+        for pause in pauses:
+            if pause.overlaps(after, end):
+                if pause.start - after >= 100:
+                    blocks.append({"start": clock_time(after), "end": clock_time(pause.start), "label": "Free time"})
+                after = pause.end
         if end - after >= 100:
-            label = "Lunch and downtime" if after < 14 * 60 and end > 12 * 60 else "Free time"
-            blocks.append({"start": clock_time(after), "end": clock_time(end), "label": label})
+            blocks.append({"start": clock_time(after), "end": clock_time(end), "label": "Free time"})
         after, previous = stop.end, stop.place_id
-    after += day.data.transfer_time(previous, day.data.destination_id)
+    if day.plan.plan.stops:
+        after = day.data.earliest_arrival(day.date, after, day.data.transfer_time(previous, day.data.destination_id))
     until = 18 * 60 + 30
+    for pause in pauses:
+        if pause.overlaps(after, until):
+            if pause.start - after >= 100:
+                blocks.append({"start": clock_time(after), "end": clock_time(pause.start), "label": "Free time"})
+            after = pause.end
     if until - after >= 100:
         block = {"start": clock_time(after), "end": clock_time(until), "label": "Rest or explore near your stay"}
         nearby = []
@@ -813,7 +912,10 @@ def _local_legs(day: LiveDay, stay: LiveStay) -> list[dict]:
         start_name, start_point = points[left]
         end_name, end_point = points[right]
         allowance = day.data.transfer_time(left, right)
-        leaves = stops[index].start - allowance if index < len(stops) else stops[-1].end
+        if index < len(stops):
+            leaves = day.data.latest_departure(day.date, stops[index].start, allowance)
+        else:
+            leaves = day.data.earliest_arrival(day.date, stops[-1].end, allowance) - allowance
         directions_label = {"walking": "Walking directions", "transit": "Transit directions", "driving": "Driving directions"}[mode]
         route = {"label": directions_label, "url": directions(start_point, end_point, mode)}
         options = []
@@ -852,6 +954,7 @@ def _excursion_transport(excursion: Listing, stay: LiveStay, day: date) -> dict:
 
 def _day_payload(day: LiveDay, stay: LiveStay) -> dict:
     excursion = day.excursion
+    legs = _local_legs(day, stay)
     excursion_info = None
     if excursion:
         excursion_info = {
@@ -863,12 +966,13 @@ def _day_payload(day: LiveDay, stay: LiveStay) -> dict:
             "booking": _search(f"{excursion.name} from {stay.research.destination.name} day trip transport official tickets {day.date}"),
         }
     return {
-        "date": day.date.isoformat(), "label": day.label, "mode": day.mode, "optimizer": day.optimizer,
+        "date": day.date.isoformat(), "label": day.label if excursion or day.plan.plan.stops else "Free day",
+        "mode": day.mode if excursion or day.plan.plan.stops else "Open schedule", "optimizer": day.optimizer,
         "city": stay.research.destination.name, "stay_index": day.stay_index,
         "routing_source": _source(day.routing_source) if day.routing_source else None,
         "warnings": day.warnings, "excursion": excursion_info,
-        "free_time": [] if excursion else _free_time(day, stay), "evening": None if excursion else _evening(day, stay),
-        "legs": _local_legs(day, stay),
+        "free_time": [] if excursion else _free_time(day, stay, legs), "evening": None if excursion else _evening(day, stay),
+        "legs": legs,
         "stops": [
             {
                 **_listing_payload(day.entries[stop.place_id]), "start": clock_time(stop.start), "end": clock_time(stop.end),
@@ -896,6 +1000,17 @@ def result_payload(trip: LiveTrip) -> dict:
     nights = max(0, (trip.dates.departure - trip.dates.arrival).days)
     hotel_limit = trip.request.hotel_nightly_usd
     rental_limit = trip.request.rental_total_usd
+    covered = {day.date.isoformat() for day in trip.days} | {item["day"] for item in trip.transfers}
+    open_days = []
+    for offset in range(nights + 1):
+        day = trip.dates.arrival + timedelta(days=offset)
+        if day.isoformat() in covered or (trip.request.origin and day == trip.dates.arrival):
+            continue
+        departure = bool(trip.request.origin and day == trip.dates.departure)
+        open_days.append({
+            "day": day.isoformat(), "label": "Departure day" if departure else "Free day",
+            "detail": "Reserved for your return travel." if departure else "No activities were scheduled for this date.",
+        })
     return {
         "destination": " → ".join(stay["destination"] for stay in stays),
         "country": " · ".join(dict.fromkeys(stay["country"] for stay in stays)),
@@ -914,6 +1029,7 @@ def result_payload(trip: LiveTrip) -> dict:
         "weather": trip.research.weather, "forecast_checked": trip.research.forecast is not None,
         "hotels": [hotel for stay in stays for hotel in stay["hotels"]],
         "stays": stays, "offers": trip.offers, "transfers": trip.transfers, "changes": trip.changes,
+        "open_days": open_days,
         "warnings": trip.warnings, "sources": [_source(source) for source in dict.fromkeys(
             (*trip.route_sources, *(source for stay in trip.stays for source in stay.research.sources))
         )],

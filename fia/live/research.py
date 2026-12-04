@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from threading import Lock
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from fia.contracts import RequestError
@@ -106,6 +106,9 @@ class Research:
 
 def public_url(value: object) -> str | None:
     if not isinstance(value, str) or len(value) > 2_000:
+        return None
+    decoded = unquote(value)
+    if "{{" in decoded or "}}" in decoded:
         return None
     try:
         url = urlsplit(value.strip())
