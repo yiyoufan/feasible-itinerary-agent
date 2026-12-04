@@ -253,6 +253,23 @@ def _map_places(city: Destination, include_nature: bool) -> list[Listing]:
     if include_nature:
         query += f'(nwr(around:48000,{center})["leisure"="nature_reserve"]["name"];nwr(around:48000,{center})["waterway"="waterfall"]["name"];);out center 80;'
     body, _ = _get(_OSM, {"data": query}, timeout=9)
+    return _map_listings(body)
+
+
+def nearby_attractions(point: tuple[float, float], radius_km: float, *, include_nature: bool) -> list[Listing]:
+    area = f"{radius_km * 1_000:.0f},{point[0]:.5f},{point[1]:.5f}"
+    query = (
+        '[out:json][timeout:7];('
+        f'nwr(around:{area})["tourism"~"^(museum|attraction|viewpoint|gallery)$"]["name"]["opening_hours"];'
+        f'nwr(around:{area})["leisure"="park"]["name"]["opening_hours"];'
+    )
+    if include_nature:
+        query += f'nwr(around:{area})["leisure"="nature_reserve"]["name"]["opening_hours"];'
+    body, _ = _get(_OSM, {"data": query + ');out center 70;'}, timeout=9)
+    return _map_listings(body)
+
+
+def _map_listings(body: dict) -> list[Listing]:
     result = []
     for item in body.get("elements", []):
         tags = item.get("tags", {})
@@ -278,7 +295,7 @@ def _map_places(city: Destination, include_nature: bool) -> list[Listing]:
             "osm:" + osm_id, name, category, point, sources,
             public_url(tags.get("contact:website") or tags.get("website")),
             mapped_hours=tags.get("opening_hours"),
-            outdoor=category == "nature" or how == "viewpoint", budget=how in {"hostel", "guest_house"},
+            outdoor=category == "nature" or how == "viewpoint" or tags.get("leisure") == "park", budget=how in {"hostel", "guest_house"},
             airport_code=tags.get("iata"),
         ))
     return result

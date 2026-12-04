@@ -9,7 +9,7 @@ from fia.data import TripData
 from fia.llm.parley import ParleyParser, ParleySettings
 from fia.live.intake import TripDates, TripRequest, interpret_trip, select_dates
 from fia.live.optimizer import optimize_day
-from fia.live.research import Listing, Research, Source, distance_km, normalized, research_trip, route_matrix, weather_forecast
+from fia.live.research import Listing, Research, Source, distance_km, nearby_attractions, normalized, research_trip, route_matrix, weather_forecast
 from fia.tools import ItineraryTools
 from fia.verifier import verify_itinerary
 
@@ -292,6 +292,63 @@ def _closure_target(trip: LiveTrip, day: date, name: str) -> Stop:
     raise RequestError("Which stop is closed? Use the name shown in the itinerary for the selected day.")
 
 
+def _preview_live_closure(trip: LiveTrip, current: LiveDay, closed: Stop, data: TripData,
+                          base: tuple[float, float]) -> tuple[LiveDay, dict]:
+    original = current.entries[closed.place_id]
+    closed_place = replace(data.places[closed.place_id], hours={**data.places[closed.place_id].hours, closed.day: ()})
+    data = replace(data, places={**data.places, closed.place_id: closed_place})
+    removal = ItineraryTools(data).preview_closure(current.plan, closed.place_id)
+    driving = current.mode == "Drive"
+    radius = 12 if driving else 2.5
+    warnings = list(current.warnings)
+    try:
+        nearby = nearby_attractions(original.coordinates, radius, include_nature=driving)
+    except (OSError, ValueError, KeyError, TypeError):
+        nearby = []
+        warnings.append("The nearby map search was unavailable. Checked available places from the trip research.")
+    scheduled = {normalized(day.entries[stop.place_id].name) for day in trip.days for stop in day.plan.plan.stops}
+    unavailable = {normalized(place.name) for place in data.places.values() if not place.hours.get(closed.day)}
+    candidates = {}
+    for listing in (*trip.research.places, *nearby):
+        name = normalized(listing.name)
+        if name in scheduled or name in unavailable or listing.coordinates is None:
+            continue
+        distance = distance_km(original.coordinates, listing.coordinates)
+        if distance > radius:
+            continue
+        windows, label = _listing_hours(listing, closed.day, data.days[closed.day])
+        if not windows or "unconfirmed" in label:
+            continue
+        place = Place(listing.id, listing.name, data.city, 100 if listing.category == "nature" else 60,
+                      {closed.day: windows}, (), listing.outdoor)
+        candidates.setdefault(name, (distance, listing, place, label))
+    shortlist = sorted(candidates.values(), key=lambda option: (option[1].category != original.category, option[0]))[:12]
+    change = {"kind": "closure", "day": closed.day.isoformat(), "name": original.name, "closed_id": closed.place_id,
+              "before": f"{clock_time(closed.start)}–{clock_time(closed.end)}", "after": "Open time"}
+    if shortlist:
+        points = {data.origin_id: base, **{item.id: item.coordinates for item in current.entries.values()}}
+        points.update({item.id: item.coordinates for _, item, _, _ in shortlist})
+        routes, source = route_matrix(points, driving=driving)
+        for distance, listing, place, label in shortlist:
+            # Keep the saved travel times for untouched legs, even if the route provider has changed.
+            travel = {key: {**row, place.id: routes[key][place.id]} for key, row in data.travel.items()}
+            travel[place.id] = {key: routes[place.id][key] for key in travel}
+            candidate_data = replace(data, places={**data.places, place.id: place}, travel=travel)
+            repaired = ItineraryTools(candidate_data).preview_replacement(current.plan, closed, place)
+            if repaired is None:
+                continue
+            stop = next(stop for stop in repaired.plan.stops if stop.place_id == place.id)
+            change.update(replacement=listing.name, replacement_id=listing.id, after=f"{clock_time(stop.start)}–{clock_time(stop.end)}",
+                          distance_km=round(distance, 2), route_estimated=source is None)
+            if source is None:
+                warnings.append("The replacement transfers use rough estimates. Check the route before you leave.")
+            return replace(current, data=candidate_data, plan=repaired, entries={**current.entries, place.id: listing},
+                           hours={**current.hours, place.id: label}, routing_source=source or current.routing_source,
+                           warnings=tuple(dict.fromkeys(warnings))), change
+    warnings.append("No nearby replacement with known hours fit between the saved visits. The preview leaves the time open.")
+    return replace(current, data=data, plan=removal, warnings=tuple(dict.fromkeys(warnings))), change
+
+
 def repair_live(trip: LiveTrip, day: date, text: str, settings: ParleySettings) -> LiveTrip:
     current = next((item for item in trip.days if item.date == day), None)
     if current is None:
@@ -308,12 +365,7 @@ def repair_live(trip: LiveTrip, day: date, text: str, settings: ParleySettings) 
         raise RequestError("Choose today or a future activity day to preview a repair.")
     clock = DemoClock(day, now.hour * 60 + now.minute) if day == now.date() else current.data.clock
     base = trip.hotels[0].coordinates if trip.hotels else trip.research.destination.coordinates
-    points = {"base": base, **{key: item.coordinates for key, item in current.entries.items()}}
-    travel, route_source = route_matrix(points, driving=current.mode == "Drive")
     warnings = list(current.warnings)
-    if route_source is None:
-        travel, route_source = current.data.travel, current.routing_source
-        warnings.append("Route refresh was unavailable. This preview uses the saved travel times.")
     research = trip.research
     rain = current.data.rain
     if now.date() <= day <= now.date() + timedelta(days=15):
@@ -323,22 +375,23 @@ def repair_live(trip: LiveTrip, day: date, text: str, settings: ParleySettings) 
             research = replace(research, forecast={**(research.forecast or {}), **forecast}, sources=tuple(dict.fromkeys((*research.sources, source))))
         except (OSError, ValueError, KeyError, TypeError):
             warnings.append("The hourly forecast could not be refreshed for this preview.")
-    live_data = replace(current.data, clock=clock, travel=travel, rain=rain)
+    live_data = replace(current.data, clock=clock, rain=rain)
     if isinstance(event, Stop):
-        place = live_data.places[event.place_id]
-        reported_closed = replace(place, hours={**place.hours, day: ()})
-        live_data = replace(live_data, places={**live_data.places, place.id: reported_closed})
-        repaired = ItineraryTools(live_data).preview_closure(current.plan, place.id)
-        changes = ({"name": place.name, "day": day.isoformat(), "before": clock_time(event.start), "after": "Removed · reported closed"},)
-        if not repaired.plan.stops:
-            warnings.append("The reported closure leaves this activity day open.")
+        refreshed, change = _preview_live_closure(trip, replace(current, warnings=tuple(warnings)), event, live_data, base)
+        changes = (change,)
     else:
+        points = {"base": base, **{key: item.coordinates for key, item in current.entries.items()}}
+        travel, route_source = route_matrix(points, driving=current.mode == "Drive")
+        if route_source is None:
+            travel, route_source = current.data.travel, current.routing_source
+            warnings.append("Route refresh was unavailable. This preview uses the saved travel times.")
+        live_data = replace(live_data, travel=travel)
         repaired = ItineraryTools(live_data).preview_delay(current.plan, event)
         changes = tuple({
             "name": current.entries[item.before.place_id].name, "day": day.isoformat(),
             "before": clock_time(item.before.start), "after": clock_time(item.after.start),
         } for item in repaired.changes)
-    refreshed = replace(current, data=live_data, plan=repaired, routing_source=route_source, warnings=tuple(dict.fromkeys(warnings)))
+        refreshed = replace(current, data=live_data, plan=repaired, routing_source=route_source, warnings=tuple(dict.fromkeys(warnings)))
     days = tuple(refreshed if item.date == day else item for item in trip.days)
     return replace(trip, days=days, research=research, changes=changes, checked_at=datetime.now().astimezone().isoformat(timespec="seconds"))
 
@@ -390,7 +443,7 @@ def result_payload(trip: LiveTrip) -> dict:
                 "warnings": day.warnings,
                 "stops": [
                     {
-                        **listing(day.entries[stop.place_id]), "start": clock_time(stop.start), "end": clock_time(stop.end),
+                        **listing(day.entries[stop.place_id]), "id": stop.place_id, "start": clock_time(stop.start), "end": clock_time(stop.end),
                         "hours": day.hours[stop.place_id], "required": stop.place_id in day.plan.must_do_ids,
                     }
                     for stop in day.plan.plan.stops
