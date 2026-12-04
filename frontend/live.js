@@ -8,6 +8,7 @@ const feedback = byId("live-feedback");
 const displayDate = new Intl.DateTimeFormat("en-US", {weekday: "short", month: "short", day: "numeric", timeZone: "UTC"});
 const dateValue = (date) => new Date(`${date}T00:00:00Z`);
 const dateText = (date) => displayDate.format(dateValue(date));
+const displayRange = new Intl.DateTimeFormat("en-US", {month: "long", day: "numeric", year: "numeric", timeZone: "UTC"});
 const usd = new Intl.NumberFormat("en-US", {style: "currency", currency: "USD", maximumFractionDigits: 2});
 let state = {};
 let busy = false;
@@ -52,20 +53,37 @@ function locationLinks(item) {
 }
 
 function dayCard(day) {
-  const panel = card(`${dateText(day.date)} · ${day.label}`, `${day.mode} · ${day.optimizer}`);
-  const visits = el("ol", "live-rows");
+  const panel = el("section", "card live-card itinerary-day");
+  const header = el("div", "itinerary-day-header");
+  const title = el("div");
+  const date = el("time", "day-date", dateText(day.date));
+  date.dateTime = day.date;
+  title.append(date, el("h3", "day-title", day.label));
+  header.append(title, el("span", "day-mode", day.mode));
+  panel.append(header);
+  const visits = el("ol", "day-timeline");
   for (const stop of day.stops) {
     const row = el("li", "live-stop");
-    row.append(el("time", "stop-time", `${stop.start}–${stop.end}`));
-    const content = el("div");
-    content.append(el("h3", "", stop.name), el("p", "hint", stop.hours), locationLinks(stop));
-    if (stop.required) content.append(el("span", "stop-tag", "Must-do"));
-    row.append(content);
+    const marker = el("span", "timeline-marker");
+    marker.setAttribute("aria-hidden", "true");
+    const content = el("div", "stop-content");
+    const stopTitle = el("div", "stop-title");
+    stopTitle.append(el("h4", "", stop.name));
+    if (stop.required) stopTitle.append(el("span", "stop-tag", "Must-do"));
+    content.append(stopTitle, el("p", "hint", stop.hours), locationLinks(stop));
+    row.append(el("span", "stop-time", `${stop.start}–${stop.end}`), marker, content);
     visits.append(row);
   }
-  panel.append(visits);
-  if (day.warnings.length) panel.append(warnings(day.warnings));
-  if (day.route_source) panel.append(links([day.route_source]));
+  if (day.stops.length) panel.append(visits);
+  const notes = el("div", "day-notes");
+  notes.append(el("span", "hint", `Planner · ${day.optimizer}`));
+  if (day.route_source) notes.append(links([day.route_source]));
+  panel.append(notes);
+  if (day.warnings.length) {
+    const checks = warnings(day.warnings);
+    checks.classList.add("day-checks");
+    panel.append(checks);
+  }
   return panel;
 }
 
@@ -162,19 +180,35 @@ function render() {
   results.replaceChildren();
   results.hidden = !trip;
   if (!trip) return;
-  const heading = el("div", "trip-head");
-  const title = el("div");
-  const name = el("h2", "", `${trip.destination}, ${trip.country}`);
-  name.append(el("span", draft ? "status pending" : "status", draft ? "Draft" : "Saved"));
-  title.append(name, el("p", "hint", `${dateText(trip.arrival)} to ${dateText(trip.departure)} · Based at ${trip.base}`));
-  heading.append(title);
+  const heading = el("header", "trip-head");
+  const top = el("div", "trip-head-top");
+  const title = el("div", "trip-heading");
+  const name = el("h2", "", trip.destination);
+  name.id = "trip-title";
+  name.tabIndex = -1;
+  title.append(el("p", "trip-country", trip.country), name);
+  const actions = el("div", "trip-actions");
+  actions.append(el("span", draft ? "status pending" : "status", draft ? "Draft" : "Saved"));
+  top.append(title, actions);
   if (draft) {
     const approve = el("button", "button button-primary", trip.changes.length ? "Approve repair" : "Save itinerary");
     approve.type = "button";
     approve.dataset.liveAction = "";
     approve.addEventListener("click", () => send("/api/approve", {draft_id: draft.id}, "Saving itinerary…"));
-    heading.append(approve);
+    actions.append(approve);
   }
+  const summary = el("dl", "trip-summary");
+  const duration = `${trip.days.length} ${trip.days.length === 1 ? "activity day" : "activity days"} · ${trip.nights} ${trip.nights === 1 ? "night" : "nights"}`;
+  for (const [label, value] of [
+    ["Travel dates", displayRange.formatRange(dateValue(trip.arrival), dateValue(trip.departure))],
+    ["Duration", duration],
+    ["Trip base", trip.base],
+  ]) {
+    const fact = el("div");
+    fact.append(el("dt", "", label), el("dd", "", value));
+    summary.append(fact);
+  }
+  heading.append(top, summary);
   results.append(heading);
   if (trip.warnings.length) {
     const panel = card("Checks still needed");
@@ -184,6 +218,7 @@ function render() {
   }
   const grid = el("div", "live-grid");
   const plan = el("div", "live-stack");
+  plan.append(el("h3", "section-title", "Day-by-day itinerary"));
   if (trip.changes.length && draft) {
     const diff = card("Proposed changes");
     const rows = el("ul", "live-rows");
@@ -196,6 +231,7 @@ function render() {
   for (const day of trip.days) plan.append(dayCard(day));
   for (const transfer of trip.transfers) {
     const panel = card(transfer.label, dateText(transfer.day));
+    panel.classList.add("trip-transfer");
     if (transfer.terminal) {
       panel.append(el("p", "", `Leave the base at ${transfer.leave}. Reach the terminal by ${transfer.terminal}. Departure ${transfer.flight}.`));
     }
@@ -204,7 +240,7 @@ function render() {
     plan.append(panel);
   }
   const research = el("aside", "live-stack");
-  research.append(hotelsCard(trip), weatherCard(trip), budgetCard(trip));
+  research.append(el("h3", "section-title", "Trip details"), hotelsCard(trip), weatherCard(trip), budgetCard(trip));
   const sources = card("Research details", trip.model);
   sources.append(el("p", "hint", `Checked ${new Date(trip.checked_at).toLocaleString()}. Dates and times use ${trip.timezone}.`), links(trip.sources));
   if (trip.alternatives.length) {
@@ -247,6 +283,7 @@ async function send(path, body, pending) {
       render();
     }
     showMessage(data.message, !response.ok, data.violations);
+    if (response.ok && path === "/api/plan") byId("trip-title")?.focus();
   } catch {
     showMessage("The server could not complete this request. Check the terminal and try again.", true);
   } finally {
