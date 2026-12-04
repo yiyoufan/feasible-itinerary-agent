@@ -6,6 +6,12 @@ const brief = byId("brief");
 const briefPlaceholder = brief.placeholder;
 const results = byId("trip-results");
 const feedback = byId("live-feedback");
+const progressPanel = byId("live-progress");
+const cancelButton = byId("cancel-generation");
+const progressStages = [
+  ["read", "Reading your request"], ["research", "Researching places and routes"],
+  ["schedule", "Putting the itinerary together"], ["verify", "Checking and refining the itinerary"],
+];
 const displayDate = new Intl.DateTimeFormat("en-US", {weekday: "short", month: "short", day: "numeric", timeZone: "UTC"});
 const displayWindow = new Intl.DateTimeFormat("en-US", {year: "numeric", month: "short", day: "numeric", timeZone: "UTC"});
 const dateValue = (date) => new Date(`${date}T00:00:00Z`);
@@ -14,6 +20,7 @@ const usd = new Intl.NumberFormat("en-US", {style: "currency", currency: "USD", 
 let state = {};
 let busy = false;
 let startNew = false;
+let currentJob = null;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -256,8 +263,10 @@ function transferCard(transfer) {
 function revisionForm(trip) {
   const panel = card("Revise this itinerary");
   panel.classList.add("live-revision");
-  const help = el("p", "hint", "Replace a city or country, or change an activity day to city sights or nature. To report a delay or closure, save the itinerary and use Repair a day. Removing an individual stop on request is currently unavailable.");
+  const help = el("div", "revision-guide");
   help.id = "revision-help";
+  const examples = el("p", "hint");
+  help.append(examples, el("p", "hint", "One change per preview. For new dates or a different trip length, start a new plan. To report a delay or closure, save the itinerary and use Repair a day. Removing an individual stop on request is unavailable."));
   panel.append(help);
   const form = el("form");
   const scope = el("div", "field");
@@ -284,7 +293,15 @@ function revisionForm(trip) {
   input.rows = 2;
   input.maxLength = 2000;
   input.required = true;
-  input.placeholder = "Replace Medellín with Cartagena, or make day 3 a nature day.";
+  function showExamples() {
+    const selectedDay = dates.value !== "";
+    examples.textContent = selectedDay
+      ? "For the selected day, try ‘Make this a nature day’ or ‘Plan city sights instead.’ A day that has already started or has a fixed booking may be locked."
+      : "For the whole itinerary, try ‘Replace Medellín with Cartagena’ or ‘Replace Peru with Chile.’ The current travel dates stay in place.";
+    input.placeholder = selectedDay ? "Make this a nature day using a rental car." : "Replace Medellín with Cartagena.";
+  }
+  dates.addEventListener("change", showExamples);
+  showExamples();
   field.append(label, input);
   const preview = el("button", "button button-primary", "Preview revision");
   preview.type = "submit";
@@ -304,6 +321,9 @@ function render() {
   byId("brief-label").textContent = followUp ? (originQuestion ? "Your starting city or airport" : "Your destination") : "Your trip request";
   byId("plan-button").textContent = followUp ? "Continue" : "Research my trip";
   byId("load-example").textContent = followUp ? "Start a new trip" : "Try Guadalajara";
+  byId("brief-guide").hidden = Boolean(followUp);
+  if (followUp) brief.removeAttribute("aria-describedby");
+  else brief.setAttribute("aria-describedby", "brief-guide");
   brief.placeholder = followUp ? (originQuestion ? "Boston, BOS, or a local itinerary only" : "Bogotá, Colombia") : briefPlaceholder;
   const draft = state.draft;
   const previous = state.previous_result_only;
@@ -421,37 +441,135 @@ function showMessage(message, error, violations = [], changes = []) {
   if (error) feedback.focus();
 }
 
+async function request(path, body) {
+  const response = await fetch(path, body ? {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+  } : {cache: "no-store"});
+  return {ok: response.ok, data: await response.json()};
+}
+
+function restoreRevisionInput(body) {
+  if (!body || !byId("revision-message")) return;
+  byId("revision-message").value = body.message;
+  const scope = byId("revision-date");
+  scope.value = body.date;
+  scope.dispatchEvent(new Event("change"));
+}
+
+function applyResponse(path, body, data, ok) {
+  if (ok && (data.question || (path === "/api/plan" && !Object.hasOwn(data, "change_facts")))) startNew = false;
+  if (data.state) {
+    state = data.state;
+    render();
+  }
+  showMessage(data.message ?? (path === "/api/session" ? state.follow_up?.message : undefined),
+    !ok, data.violations, data.change_facts);
+  if (data.question) {
+    brief.value = "";
+    brief.focus();
+  }
+  if (path === "/api/revise" && !ok) restoreRevisionInput(body);
+}
+
+function showProgress(stage) {
+  const index = progressStages.findIndex(([key]) => key === stage);
+  if (index < 0) return;
+  const status = byId("progress-status");
+  const label = `Step ${index + 1} of ${progressStages.length} · ${progressStages[index][1]}`;
+  if (status.textContent !== label) status.textContent = label;
+  byId("progress-bar").value = index;
+}
+
+function finishGeneration(tracked, payload) {
+  if (currentJob !== tracked) return;
+  currentJob = null;
+  progressPanel.hidden = true;
+  const job = payload.job;
+  if (!job || job.id !== tracked.id || job.status === "cancelled") {
+    if (payload.state) {
+      state = payload.state;
+      render();
+    }
+    if (tracked.action === "/api/revise") restoreRevisionInput(tracked.body);
+    showMessage(job?.status === "cancelled" ? "Request cancelled. Your previous itinerary, if any, is still available."
+      : "This request is no longer active. Check the latest itinerary or try again.", false);
+    feedback.focus();
+  } else {
+    applyResponse(job.action, tracked.body, {...job.response, state: payload.state}, job.ok);
+    if (job.ok && !job.response?.question) {
+      const heading = results.querySelector("h2");
+      if (heading) {
+        heading.tabIndex = -1;
+        heading.focus();
+      }
+    }
+  }
+  setBusy(false);
+}
+
+async function watchGeneration(job, body) {
+  const tracked = {id: job.id, action: job.action, body};
+  currentJob = tracked;
+  setBusy(true);
+  showMessage();
+  progressPanel.hidden = false;
+  cancelButton.disabled = false;
+  cancelButton.textContent = "Cancel";
+  showProgress(job.stage);
+  if (body) progressPanel.focus();
+  while (currentJob === tracked) {
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    if (currentJob !== tracked) break;
+    try {
+      const {ok, data} = await request("/api/generation");
+      if (currentJob !== tracked) break;
+      if (!ok) throw new Error("Progress is temporarily unavailable");
+      if (!data.job || data.job.id !== tracked.id || data.job.status !== "running") {
+        finishGeneration(tracked, data);
+        break;
+      }
+      showProgress(data.job.stage);
+    } catch {
+      if (currentJob === tracked) byId("progress-status").textContent = "Reconnecting to the request…";
+    }
+  }
+}
+
+cancelButton.addEventListener("click", async () => {
+  const tracked = currentJob;
+  if (!tracked) return;
+  cancelButton.disabled = true;
+  cancelButton.textContent = "Cancelling…";
+  try {
+    const {ok, data} = await request("/api/generation/cancel", {id: tracked.id});
+    if (currentJob === tracked && ok) finishGeneration(tracked, data);
+  } catch {
+    if (currentJob === tracked) showMessage("Could not send the cancellation. Try again.", true);
+  } finally {
+    if (currentJob === tracked) {
+      cancelButton.disabled = false;
+      cancelButton.textContent = "Cancel";
+    }
+  }
+});
+
 async function send(path, body, pending) {
   if (busy) return;
   setBusy(true);
   showMessage(pending, false);
   try {
-    const response = await fetch(path, body ? {
-      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
-    } : {});
-    const data = await response.json();
-    if (response.ok && (data.question || (path === "/api/plan" && !Object.hasOwn(data, "change_facts")))) startNew = false;
-    if (data.state) {
-      state = data.state;
-      render();
-    }
-    showMessage(data.message ?? (path === "/api/session" ? state.follow_up?.message : undefined),
-      !response.ok, data.violations, data.change_facts);
-    if (data.question) {
-      brief.value = "";
-      brief.focus();
-    }
-    if (path === "/api/revise") {
-      if (!response.ok && byId("revision-message")) {
-        byId("revision-message").value = body.message;
-        byId("revision-date").value = body.date;
-      }
-      if (!feedback.hidden) feedback.focus();
+    const generates = ["/api/plan", "/api/revise", "/api/repair"].includes(path);
+    const {ok, data} = await request(generates ? "/api/generation" : path, generates ? {action: path, input: body} : body);
+    if (!generates) applyResponse(path, body, data, ok);
+    if (data.job?.status === "running") {
+      watchGeneration(data.job, generates && ok ? body : null);
+    } else if (generates) {
+      applyResponse(path, body, data, ok);
     }
   } catch {
-    showMessage("The server could not complete this request. Check the terminal and try again.", true);
+    showMessage("The server could not complete this request. Try again.", true);
   } finally {
-    setBusy(false);
+    if (!currentJob) setBusy(false);
   }
 }
 

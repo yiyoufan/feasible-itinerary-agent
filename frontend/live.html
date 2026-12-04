@@ -28,12 +28,26 @@
             <label for="brief" id="brief-label">Your trip request</label>
             <button type="button" class="button button-secondary" id="load-example">Try Guadalajara</button>
           </div>
-          <textarea id="brief" name="message" rows="5" maxlength="4000" required placeholder="10 days in Colombia from Boston. I'd like museums, local food, and time in more than one city."></textarea>
-          <small class="hint">Plan cities or countries in one trip, up to 14 calendar days.</small>
+          <div id="brief-guide" class="brief-guide">
+            <p>Include these details to help build a plan that fits.</p>
+            <ul>
+              <li><strong>Destination and starting point.</strong> Give your starting city or airport, or say you're already there.</li>
+              <li><strong>Travel dates or duration.</strong> Give exact dates, or a month and trip length of up to 14 calendar days.</li>
+              <li><strong>Constraints.</strong> Add any fixed appointments, deadline to be back home, must-see places, or transport and budget limits.</li>
+            </ul>
+          </div>
+          <textarea id="brief" name="message" rows="5" maxlength="4000" aria-describedby="brief-guide" required placeholder="From Boston to Guadalajara, Feb 4–7, 2027. One city day and one nature day. I need to be back in Boston by Sunday evening."></textarea>
           <button type="submit" class="button button-primary" id="plan-button">Research my trip</button>
         </form>
       </section>
       <noscript><p>Enable JavaScript to build your trip.</p></noscript>
+      <section id="live-progress" class="card live-progress" aria-label="Request progress" tabindex="-1" hidden>
+        <div class="live-progress-header">
+          <p id="progress-status" role="status"></p>
+          <button type="button" id="cancel-generation" class="button button-secondary">Cancel</button>
+        </div>
+        <progress id="progress-bar" max="4" value="0" aria-labelledby="progress-status"></progress>
+      </section>
       <div id="live-feedback" class="feedback" aria-live="polite" tabindex="-1" hidden></div>
       <section id="trip-results" aria-live="polite" aria-label="Trip results" hidden></section>
       <footer>Place and routing data includes <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>. <a href="https://www.openstreetmap.org/fixthemap">Fix the map</a>.</footer>
