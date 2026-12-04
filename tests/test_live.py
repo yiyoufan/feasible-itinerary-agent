@@ -3,7 +3,8 @@ import unittest
 from dataclasses import replace
 from datetime import date, timedelta
 from http.client import HTTPConnection
-from threading import Thread
+from threading import Event, Thread
+from time import monotonic, sleep
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -12,11 +13,86 @@ from fia.llm.outputs import repair_event
 from fia.llm.parley import ParleySettings
 from fia.live.intake import TripRequest, decode_brief, interpret_trip, select_dates
 from fia.live.planner import make_plan, opening_windows, repair_live, result_payload
+from fia.live.progress import checkpoint
 from fia.live.research import Destination, Listing, Research, Source, guide_listings, merge_listings
 from fia.web import DemoHandler, DemoServer, WebSession
 
 
 class LivePlanningTests(unittest.TestCase):
+    def test_generation_progress_cancel_keeps_draft_and_allows_retry(self) -> None:
+        today = date.today()
+        source = Source("Test provider", "https://example.test/guide")
+        settings = ParleySettings("https://parley.api.mit.edu/v1", "test-key", "test-model")
+
+        def trip(city):
+            request = TripRequest(city, activity_days=1)
+            research = Research(Destination(city, "Test Country", 20.67, -103.35, "UTC", source),
+                                (), (), None, (), None, None, (source,), ())
+            return make_plan(request, select_dates(request, today), research, "test")
+
+        prior, replacement = trip("Guadalajara"), trip("Boston")
+        researching, release, worker_stopped = Event(), Event(), Event()
+        attempts = 0
+
+        def plan(*args):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return prior
+            checkpoint("research")
+            if attempts == 2:
+                researching.set()
+                try:
+                    self.assertTrue(release.wait(5))
+                    checkpoint("schedule")
+                finally:
+                    worker_stopped.set()
+            checkpoint("verify")
+            return replacement
+
+        with (patch("fia.web.plan_live", side_effect=plan), patch("fia.web.trip_completion", return_value={"city": "Guadalajara"}),
+              patch.object(DemoHandler, "log_message"), DemoServer(0, live_settings=settings) as server):
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            port = server.server_port
+
+            def read(path):
+                connection = HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    connection.request("GET", path, headers={"Cookie": cookie})
+                    return json.load(connection.getresponse())
+                finally:
+                    connection.close()
+
+            try:
+                cookie, original = self._http(port, "/api/plan", {"message": "Plan Guadalajara"})
+                draft_id = original["state"]["draft"]["id"]
+                action = {"action": "/api/plan", "input": {"message": "Plan a different trip"}}
+                _, started = self._http(port, "/api/generation", action, cookie, expected_status=202)
+                job_id = started["job"]["id"]
+                self.assertTrue(researching.wait(5))
+                active = read("/api/session")
+                self.assertEqual(active["job"]["stage"], "research")
+                self.assertEqual(active["state"]["draft"]["id"], draft_id)
+                self._http(port, "/api/approve", {"draft_id": draft_id}, cookie, expected_status=409)
+                _, cancelled = self._http(port, "/api/generation/cancel", {"id": job_id}, cookie)
+                self.assertEqual(cancelled["job"]["status"], "cancelled")
+                self.assertEqual(cancelled["state"], original["state"])
+                release.set()
+                self.assertTrue(worker_stopped.wait(5))
+                self.assertEqual(read("/api/generation")["job"]["status"], "cancelled")
+                self._http(port, "/api/generation", action, cookie, expected_status=202)
+                deadline = monotonic() + 5
+                while (finished := read("/api/generation"))["job"]["status"] == "running" and monotonic() < deadline:
+                    sleep(.01)
+                self.assertTrue(finished["job"]["ok"], finished)
+                self.assertEqual(finished["state"]["draft"]["trip"]["destination"], "Boston")
+                self.assertEqual(finished["job"]["stage"], "verify")
+            finally:
+                release.set()
+                server.shutdown()
+                worker.join(5)
+
     def test_daily_lunch_and_four_free_days_appear_without_overlapping_visits_or_travel(self) -> None:
         today = date(2026, 12, 4)
         arrive = today + timedelta(days=7)
