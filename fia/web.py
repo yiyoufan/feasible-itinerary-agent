@@ -154,7 +154,7 @@ class DemoHandler(BaseHTTPRequestHandler):
         if not self._local_host():
             return
         path = self.path.partition("?")[0]
-        if path not in POST_PATHS:
+        if path not in POST_PATHS and not (self.server.live_settings is not None and path == "/api/discard"):
             self._json(HTTPStatus.NOT_FOUND, {"message": "Action not found."})
             return
         origin = self.headers.get("Origin")
@@ -281,9 +281,13 @@ class DemoHandler(BaseHTTPRequestHandler):
             draft = session.draft_live
             if draft is None or draft.id != _text(payload, "draft_id"):
                 raise ApprovalError("This draft is no longer available. Create a new preview.")
+            if path == "/api/discard":
+                session.draft_live = None
+                return HTTPStatus.OK, {"message": "Preview discarded. Your saved itinerary is still active."}
             session.approved_live = draft.trip
             session.draft_live = None
-            return HTTPStatus.OK, {"message": "Trip saved in this session."}
+            is_closure = any(change.get("kind") == "closure" for change in draft.trip.changes)
+            return HTTPStatus.OK, {"message": "Closure update applied to your saved itinerary." if is_closure else "Trip saved in this session."}
         except RequestError as error:
             status = HTTPStatus.CONFLICT if isinstance(error, ApprovalError) else HTTPStatus.UNPROCESSABLE_ENTITY
             return status, {"message": str(error), "violations": [asdict(v) for v in error.violations]}

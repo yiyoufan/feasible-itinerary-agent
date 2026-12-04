@@ -73,6 +73,7 @@ class RepairContext:
     location_id: str
     departure: int
     removed_place_ids: frozenset[str] = frozenset()
+    replacement: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)

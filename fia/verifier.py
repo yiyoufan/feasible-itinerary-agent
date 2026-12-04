@@ -102,7 +102,16 @@ def _repair_violations(
         (stop for stop in repair.previous.stops if stop.day == repair.clock.day),
         key=lambda stop: stop.start,
     )
-    expected_order = [stop.place_id for stop in original_today if stop.place_id not in repair.removed_place_ids]
+    replacements = dict((repair.replacement,)) if repair.replacement else {}
+    expected_order = [
+        replacements.get(stop.place_id, stop.place_id) for stop in original_today
+        if stop.place_id not in repair.removed_place_ids or stop.place_id in replacements
+    ]
+    if repair.replacement:
+        old_id, _ = repair.replacement
+        for stop in original_today:
+            if stop.place_id != old_id and updated.get(stop.place_id) != stop:
+                violations.append(Violation("OTHER_VISIT_CHANGED", stop.place_id, "A replacement must preserve the other visits and their times."))
     if expected_order != [stop.place_id for stop in today]:
         violations.append(Violation("REPAIR_ORDER_CHANGED", None, "The repair must keep the remaining visits in their original order."))
 
