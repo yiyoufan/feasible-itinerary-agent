@@ -81,6 +81,13 @@ class PublicSiteTests(unittest.TestCase):
         other = {"Host": PUBLIC, "X-Forwarded-For": "198.51.100.9"}
         self.assertNotIn(self.call("POST", "/api/plan", other, PLAN)[0], (403, 429))
 
+    def test_revisions_count_toward_the_limit(self) -> None:
+        self.start(public_hosts=(PUBLIC,), limiter=UsageLimiter(per_client_hour=1))
+        headers = {"Host": PUBLIC}
+        body = {"message": "Make day 2 a nature day", "date": "", "version_id": None}
+        self.assertNotEqual(self.call("POST", "/api/revise", headers, body)[0], 429)
+        self.assertEqual(self.call("POST", "/api/revise", headers, body)[0], 429)
+
     def test_pages_are_not_limited(self) -> None:
         self.start(public_hosts=(PUBLIC,), limiter=UsageLimiter(per_client_hour=1, per_day=1))
         for _ in range(3):
