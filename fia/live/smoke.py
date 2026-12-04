@@ -84,7 +84,7 @@ def main() -> None:
                 if args.only and city not in args.only:
                     continue
                 prompt = GUADALAJARA if number == 0 else (
-                    f"Plan two full activity days in {city} in February 2027. I like landmarks and museums. "
+                    f"Plan a local itinerary only for two full activity days in {city} in February 2027. I like landmarks and museums. "
                     "Suggest a centrally located hotel near transit up to $70 per night and check historical weather."
                 )
                 try:

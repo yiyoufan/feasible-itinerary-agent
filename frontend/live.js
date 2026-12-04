@@ -3,14 +3,17 @@
 const example = "I'm flying from Boston to Guadalajara in February 2027. I can arrive Thursday or Friday and need to return Sunday. Find a clean, comfortable hotel near transit for up to $50 per night. I'd like one day of city landmarks and one day driving to nature outside the city. My rental budget is $80 and I'd prefer to return the car at the airport. Check historical weather and give me a plan with links and a budget.";
 const byId = (id) => document.getElementById(id);
 const brief = byId("brief");
+const briefPlaceholder = brief.placeholder;
 const results = byId("trip-results");
 const feedback = byId("live-feedback");
 const displayDate = new Intl.DateTimeFormat("en-US", {weekday: "short", month: "short", day: "numeric", timeZone: "UTC"});
+const displayWindow = new Intl.DateTimeFormat("en-US", {year: "numeric", month: "short", day: "numeric", timeZone: "UTC"});
 const dateValue = (date) => new Date(`${date}T00:00:00Z`);
 const dateText = (date) => displayDate.format(dateValue(date));
 const usd = new Intl.NumberFormat("en-US", {style: "currency", currency: "USD", maximumFractionDigits: 2});
 let state = {};
 let busy = false;
+let startNew = false;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -157,6 +160,12 @@ function repairForm(trip) {
 }
 
 function render() {
+  const followUp = startNew ? null : state.follow_up;
+  const originQuestion = followUp?.field === "origin";
+  byId("brief-label").textContent = followUp ? (originQuestion ? "Your starting city or airport" : "Your destination") : "Your trip request";
+  byId("plan-button").textContent = followUp ? "Continue" : "Research my trip";
+  byId("load-example").textContent = followUp ? "Start a new trip" : "Try Guadalajara";
+  brief.placeholder = followUp ? (originQuestion ? "Boston, BOS, or a local itinerary only" : "Bogotá, Colombia") : briefPlaceholder;
   const draft = state.draft;
   const trip = draft?.trip ?? state.approved;
   results.replaceChildren();
@@ -166,15 +175,28 @@ function render() {
   const title = el("div");
   const name = el("h2", "", `${trip.destination}, ${trip.country}`);
   name.append(el("span", draft ? "status pending" : "status", draft ? "Draft" : "Saved"));
-  title.append(name, el("p", "hint", `${dateText(trip.arrival)} to ${dateText(trip.departure)} · Based at ${trip.base}`));
+  const dateLabel = trip.flexible_dates ? "Proposed dates · " : "";
+  const duration = `${trip.trip_days} calendar ${trip.trip_days === 1 ? "day" : "days"} · ${trip.days.length} full activity ${trip.days.length === 1 ? "day" : "days"}`;
+  const dates = displayWindow.formatRange(dateValue(trip.arrival), dateValue(trip.departure));
+  title.append(name, el("p", "hint", `${dateLabel}${dates} · ${duration}`),
+    el("p", "hint", `${trip.origin ? `From ${trip.origin} · ` : ""}Based at ${trip.base}`));
   heading.append(title);
+  const actions = el("div", "live-links");
+  if (state.can_compare) {
+    const compare = el("button", "button button-secondary", "Compare versions");
+    compare.type = "button";
+    compare.dataset.liveAction = "";
+    compare.addEventListener("click", () => send("/api/plan", {message: "What changed?"}, "Comparing itinerary versions…"));
+    actions.append(compare);
+  }
   if (draft) {
     const approve = el("button", "button button-primary", trip.changes.length ? "Approve repair" : "Save itinerary");
     approve.type = "button";
     approve.dataset.liveAction = "";
     approve.addEventListener("click", () => send("/api/approve", {draft_id: draft.id}, "Saving itinerary…"));
-    heading.append(approve);
+    actions.append(approve);
   }
+  if (actions.childElementCount) heading.append(actions);
   results.append(heading);
   if (trip.warnings.length) {
     const panel = card("Checks still needed");
@@ -193,6 +215,7 @@ function render() {
     diff.append(rows);
     plan.append(diff);
   }
+  if (trip.origin) plan.append(card(`Arrival from ${trip.origin}`, dateText(trip.arrival)));
   for (const day of trip.days) plan.append(dayCard(day));
   for (const transfer of trip.transfers) {
     const panel = card(transfer.label, dateText(transfer.day));
@@ -223,13 +246,18 @@ function setBusy(value) {
   document.querySelectorAll("[data-live-action]").forEach((button) => { button.disabled = value; });
 }
 
-function showMessage(message, error, violations = []) {
+function showMessage(message, error, violations = [], changes = []) {
   feedback.replaceChildren();
   feedback.hidden = !message;
   feedback.classList.toggle("error", Boolean(error));
   if (!message) return;
   feedback.append(el("p", "", message));
   if (violations.length) feedback.append(warnings(violations.map((item) => item.message)));
+  if (changes.length) {
+    const list = el("ul", "live-rows");
+    for (const change of changes) list.append(el("li", "", change));
+    feedback.append(list);
+  }
   if (error) feedback.focus();
 }
 
@@ -242,11 +270,17 @@ async function send(path, body, pending) {
       method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
     } : {});
     const data = await response.json();
+    if (response.ok && (data.question || (path === "/api/plan" && !Object.hasOwn(data, "change_facts")))) startNew = false;
     if (data.state) {
       state = data.state;
       render();
     }
-    showMessage(data.message, !response.ok, data.violations);
+    showMessage(data.message ?? (path === "/api/session" ? state.follow_up?.message : undefined),
+      !response.ok, data.violations, data.change_facts);
+    if (data.question) {
+      brief.value = "";
+      brief.focus();
+    }
   } catch {
     showMessage("The server could not complete this request. Check the terminal and try again.", true);
   } finally {
@@ -254,9 +288,19 @@ async function send(path, body, pending) {
   }
 }
 
-byId("load-example").addEventListener("click", () => { brief.value = example; brief.focus(); });
+byId("load-example").addEventListener("click", () => {
+  if (state.follow_up && !startNew) {
+    startNew = true;
+    brief.value = "";
+    render();
+    showMessage();
+  } else {
+    brief.value = example;
+  }
+  brief.focus();
+});
 byId("trip-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  send("/api/plan", {message: brief.value}, "Researching places, checking routes, and looking up seasonal weather…");
+  send("/api/plan", {message: brief.value, new_trip: startNew}, "Reading your request and checking relevant trip details…");
 });
 send("/api/session");

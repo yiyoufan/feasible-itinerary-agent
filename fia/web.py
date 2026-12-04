@@ -13,8 +13,10 @@ from fia.actions import ApprovalError, DelayConfirmation, TripSession
 from fia.contracts import ClarificationRequired, RequestError, VerifiedPlan, clock_time
 from fia.data import TripData, load_lisbon
 from fia.llm import TextParser
+from fia.llm.outputs import ChangeReview, change_review
 from fia.llm.parley import ParleyParser, ParleySettings
-from fia.live.planner import LiveTrip, plan_live, repair_live, result_payload
+from fia.live.intake import TripClarification, decode_brief, trip_completion
+from fia.live.planner import LiveTrip, compare_trips, plan_live, repair_live, result_payload
 from fia.pipeline import ItineraryPipeline
 
 
@@ -90,6 +92,7 @@ def _state(session: TripSession) -> dict:
 class LiveDraft:
     id: str
     trip: LiveTrip
+    baseline: LiveTrip | None
 
 
 class WebSession:
@@ -97,6 +100,9 @@ class WebSession:
         self.trip = TripSession(pipeline) if pipeline is not None else None
         self.approved_live: LiveTrip | None = None
         self.draft_live: LiveDraft | None = None
+        self.previous_live: LiveTrip | None = None
+        self.pending_messages: tuple[str, ...] = ()
+        self.follow_up: dict[str, str] | None = None
         self.lock = Lock()
 
     def state(self) -> dict:
@@ -107,7 +113,30 @@ class WebSession:
             "parser_mode": "live",
             "approved": result_payload(self.approved_live) if self.approved_live else None,
             "draft": {"id": draft.id, "trip": result_payload(draft.trip)} if draft else None,
+            "follow_up": self.follow_up,
+            "can_compare": bool(draft.baseline if draft else self.previous_live),
         }
+
+    def comparison(self) -> dict:
+        draft = self.draft_live
+        before, after = (draft.baseline, draft.trip) if draft else (self.previous_live, self.approved_live)
+        return {
+            "preview": draft is not None,
+            "has_baseline": before is not None,
+            "facts": compare_trips(before, after),
+        }
+
+
+def _review_response(review: ChangeReview, comparison: dict) -> dict:
+    facts = comparison["facts"]
+    if not comparison["has_baseline"]:
+        message = "There isn't an earlier itinerary in this session to compare."
+    elif not facts:
+        message = "Both versions have the same scheduled visits, travel dates, base, and budget caps."
+    else:
+        message = "Changes in the preview" if comparison["preview"] else "Changes since the previous saved itinerary"
+    order = dict.fromkeys((*review.highlights, *range(1, len(facts) + 1)))
+    return {"message": message, "change_facts": [facts[index - 1] for index in order if 1 <= index <= len(facts)]}
 
 
 class DemoServer(ThreadingHTTPServer):
@@ -256,37 +285,69 @@ class DemoHandler(BaseHTTPRequestHandler):
         try:
             settings = self.server.live_settings
             if path == "/api/plan":
+                message = _text(payload, "message").strip()
+                earlier = () if payload.get("new_trip") is True else session.pending_messages
+                today = date.today()
+                comparison = session.comparison()
+                reply = trip_completion(
+                    message, settings, today, earlier_messages=earlier,
+                    clarification_field=session.follow_up["field"] if earlier and session.follow_up else None,
+                    comparison=comparison,
+                )
+                review = change_review(reply, message)
+                if review is not None:
+                    return HTTPStatus.OK, _review_response(review, comparison)
+
+                try:
+                    request = decode_brief(reply, "\n".join((*earlier, message)), today)
+                except TripClarification as question:
+                    return self._ask_trip_question(session, question, earlier, message)
                 if not self.server.research_slots.acquire(blocking=False):
                     return HTTPStatus.SERVICE_UNAVAILABLE, {"message": "Live research is busy. Try again shortly."}
                 try:
-                    session.draft_live = None
-                    trip = plan_live(_text(payload, "message"), settings)
+                    trip = plan_live(request, settings, today)
+                except TripClarification as question:
+                    return self._ask_trip_question(session, question, earlier, message)
                 finally:
                     self.server.research_slots.release()
-                session.draft_live = LiveDraft(token_urlsafe(18), trip)
+                baseline = session.approved_live or (session.draft_live.trip if session.draft_live else None)
+                session.draft_live = LiveDraft(token_urlsafe(18), trip, baseline)
+                session.pending_messages = ()
+                session.follow_up = None
                 return HTTPStatus.OK, {}
             if path == "/api/repair":
-                if session.approved_live is None:
-                    raise ApprovalError("Save the itinerary before previewing a repair.")
+                selected_day = payload.get("day")
                 try:
-                    day = date.fromisoformat(_text(payload, "day"))
-                except ValueError as error:
-                    raise RequestError("Select an activity date for the repair.") from error
-                session.draft_live = None
-                trip = repair_live(session.approved_live, day, _text(payload, "message"), settings)
+                    day = date.fromisoformat(selected_day) if isinstance(selected_day, str) else None
+                except ValueError:
+                    day = None
+                comparison = session.comparison()
+                trip = repair_live(session.approved_live, day, _text(payload, "message"), settings, comparison=comparison)
+                if isinstance(trip, ChangeReview):
+                    return HTTPStatus.OK, _review_response(trip, comparison)
                 if not trip.changes:
                     return HTTPStatus.OK, {"message": "The current schedule still fits this delay."}
-                session.draft_live = LiveDraft(token_urlsafe(18), trip)
+                session.draft_live = LiveDraft(token_urlsafe(18), trip, session.approved_live)
                 return HTTPStatus.OK, {}
             draft = session.draft_live
             if draft is None or draft.id != _text(payload, "draft_id"):
                 raise ApprovalError("This draft is no longer available. Create a new preview.")
+            session.previous_live = session.approved_live or draft.baseline
             session.approved_live = draft.trip
             session.draft_live = None
             return HTTPStatus.OK, {"message": "Trip saved in this session."}
         except RequestError as error:
             status = HTTPStatus.CONFLICT if isinstance(error, ApprovalError) else HTTPStatus.UNPROCESSABLE_ENTITY
             return status, {"message": str(error), "violations": [asdict(v) for v in error.violations]}
+
+    @staticmethod
+    def _ask_trip_question(
+        session: WebSession, question: TripClarification, earlier: tuple[str, ...], message: str,
+    ) -> tuple[HTTPStatus, dict]:
+        messages = (*earlier, message)
+        session.pending_messages = (messages[0], *messages[1:][-2:])
+        session.follow_up = {"field": question.field, "message": str(question)}
+        return HTTPStatus.OK, {"message": str(question), "question": question.field}
 
     def _json(self, status: HTTPStatus, payload: dict, cookie: str | None = None) -> None:
         self._respond(status, json.dumps(payload).encode("utf-8"), "application/json", cookie)

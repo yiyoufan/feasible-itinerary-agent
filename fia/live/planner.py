@@ -4,10 +4,12 @@ from datetime import date, datetime, timedelta
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from fia.actions import ApprovalError
 from fia.contracts import ClosureEvent, DemoClock, Interval, Plan, Place, RequestError, Stop, VerifiedPlan, clock_time
 from fia.data import TripData
+from fia.llm.outputs import ChangeReview
 from fia.llm.parley import ParleyParser, ParleySettings
-from fia.live.intake import TripDates, TripRequest, interpret_trip, select_dates
+from fia.live.intake import TripClarification, TripDates, TripRequest, interpret_trip, select_dates
 from fia.live.optimizer import optimize_day
 from fia.live.research import Listing, Research, Source, distance_km, normalized, research_trip, route_matrix, weather_forecast
 from fia.tools import ItineraryTools
@@ -145,7 +147,7 @@ def _day_trip(day: date, label: str, candidates: tuple[Listing, ...], required: 
     if any("unconfirmed" in hours[stop.place_id] for stop in plan.stops):
         warnings.append("Some visit windows depend on unconfirmed opening hours.")
     if not plan.stops:
-        warnings.append("No schedule could be built for this day from the available stops and constraints.")
+        warnings.append("This day is open. The available research and constraints did not yield a scheduled visit.")
     return LiveDay(day, label, "Drive" if driving else "Walk", data, VerifiedPlan(plan, required),
                    {item.id: item for item in candidates}, hours, route_source, optimizer, tuple(warnings))
 
@@ -235,17 +237,19 @@ def make_plan(request: TripRequest, dates: TripDates, research: Research, model:
 
     occupied = {item.id for item in required}
     days = []
+    city_days_left = len(city_days)
     for index, day in enumerate(dates.activity_days):
         outdoor = is_nature(index)
         selected = assignments[index]
         required_ids = frozenset(item.id for item in selected)
-        capacity = max(1 if outdoor else 5, len(selected))
-        for item in nature if outdoor else landmarks:
-            if len(selected) >= capacity:
-                break
-            if item.id not in occupied:
-                occupied.add(item.id)
-                selected.append(item)
+        available = [item for item in (nature if outdoor else landmarks) if item.id not in occupied]
+        capacity = 1
+        if not outdoor:
+            capacity = min(5, (len(available) + city_days_left - 1) // city_days_left)
+            city_days_left -= 1
+        open_items = [item for item in available if _listing_hours(item, day, Interval(9 * 60, 18 * 60))[0]]
+        selected.extend(open_items[:max(0, capacity - len(selected))])
+        occupied.update(item.id for item in selected)
         driving = outdoor and request.rental_car
         days.append(_day_trip(day, "Nature day" if outdoor else "City day", tuple(selected), required_ids, research, base, driving))
     offers = []
@@ -268,9 +272,12 @@ def make_plan(request: TripRequest, dates: TripDates, research: Research, model:
     )
 
 
-def plan_live(text: str, settings: ParleySettings, today: date | None = None) -> LiveTrip:
+def plan_live(request: str | TripRequest, settings: ParleySettings, today: date | None = None) -> LiveTrip:
     today = today or date.today()
-    request = interpret_trip(text, settings, today)
+    if isinstance(request, str):
+        request = interpret_trip(request, settings, today)
+    if not request.origin and not request.local_only:
+        raise TripClarification("origin", f"Where will you start your trip to {request.city}? Enter a city or airport, or say you want a local itinerary only.")
     dates = select_dates(request, today)
     return make_plan(request, dates, research_trip(request, dates.arrival, dates.departure, today), settings.model)
 
@@ -282,7 +289,9 @@ def _closure_target(trip: LiveTrip, day: date, name: str) -> Stop:
         for item in trip.days for stop in item.plan.plan.stops
     ]
     matches = [stop for stop, listing_name in candidates if key == listing_name]
-    if not matches and len(key) >= 7:
+    if not matches:
+        key = key.removeprefix("the ")
+    if not matches and len(key) >= 3:
         matches = [stop for stop, listing_name in candidates if f" {key} " in f" {listing_name} "]
     selected = [stop for stop in matches if stop.day == day]
     if len(selected) == 1:
@@ -292,13 +301,33 @@ def _closure_target(trip: LiveTrip, day: date, name: str) -> Stop:
     raise RequestError("Which stop is closed? Use the name shown in the itinerary for the selected day.")
 
 
-def repair_live(trip: LiveTrip, day: date, text: str, settings: ParleySettings) -> LiveTrip:
-    current = next((item for item in trip.days if item.date == day), None)
-    if current is None:
-        raise RequestError("Select an activity day in this trip.")
+def repair_live(
+    trip: LiveTrip | None, day: date | None, text: str, settings: ParleySettings, *, comparison: dict | None = None,
+) -> LiveTrip | ChangeReview:
     if not 0 < len(text.strip()) <= 200:
-        raise RequestError("Describe the delay in 200 characters or fewer.")
-    reported = ParleyParser(settings).repair_event(text)
+        raise RequestError("Describe the change in 200 characters or fewer.")
+    current = next((item for item in trip.days if item.date == day), None) if trip else None
+    itinerary = None
+    if trip:
+        itinerary = {
+            "selected_day": day.isoformat() if day else None,
+            "activity_days": [item.date.isoformat() for item in trip.days],
+            "timezone": trip.research.destination.timezone,
+            "return_transfer": [{key: transfer[key] for key in ("day", "terminal", "airport") if key in transfer}
+                                for transfer in trip.transfers],
+            "stops": [{
+                "name": current.entries[stop.place_id].name, "start": clock_time(stop.start), "end": clock_time(stop.end),
+                "required": stop.place_id in current.plan.must_do_ids, "pinned": stop.pinned,
+                "outdoors": current.data.places[stop.place_id].outdoor,
+            } for stop in current.plan.plan.stops] if current else [],
+        }
+    reported = ParleyParser(settings).repair_event(text, itinerary=itinerary, comparison=comparison)
+    if isinstance(reported, ChangeReview):
+        return reported
+    if trip is None:
+        raise ApprovalError("Save the itinerary before previewing a repair.")
+    if day is None or current is None:
+        raise RequestError("Select an activity day in this trip.")
     event = _closure_target(trip, day, reported.place) if isinstance(reported, ClosureEvent) else reported
     try:
         now = datetime.now(ZoneInfo(trip.research.destination.timezone))
@@ -343,6 +372,65 @@ def repair_live(trip: LiveTrip, day: date, text: str, settings: ParleySettings) 
     return replace(trip, days=days, research=research, changes=changes, checked_at=datetime.now().astimezone().isoformat(timespec="seconds"))
 
 
+def compare_trips(before: LiveTrip | None, after: LiveTrip | None) -> list[str]:
+    if before is None or after is None:
+        return []
+    facts = []
+    previous_values = {
+        "Destination": before.research.destination.name,
+        "Starting point": before.request.origin or "local itinerary",
+        "Trip dates": f"{before.dates.arrival} through {before.dates.departure}",
+        "Full activity days": len(before.days),
+        "Base": before.base_name,
+        "Nightly hotel budget": before.request.hotel_nightly_usd,
+        "Rental budget": before.request.rental_total_usd,
+    }
+    current_values = {
+        "Destination": after.research.destination.name,
+        "Starting point": after.request.origin or "local itinerary",
+        "Trip dates": f"{after.dates.arrival} through {after.dates.departure}",
+        "Full activity days": len(after.days),
+        "Base": after.base_name,
+        "Nightly hotel budget": after.request.hotel_nightly_usd,
+        "Rental budget": after.request.rental_total_usd,
+    }
+    for label, old in previous_values.items():
+        new = current_values[label]
+        if old != new:
+            if "budget" in label:
+                old = f"${old:g}" if old is not None else "no stated cap"
+                new = f"${new:g}" if new is not None else "no stated cap"
+            facts.append(f"{label} changed from {old} to {new}.")
+
+    def visits(trip: LiveTrip) -> dict[str, tuple[str, Stop]]:
+        return {stop.place_id: (day.entries[stop.place_id].name, stop)
+                for day in trip.days for stop in day.plan.plan.stops}
+
+    def window(stop: Stop) -> str:
+        return f"{stop.day} at {clock_time(stop.start)}–{clock_time(stop.end)}"
+
+    previous_visits = visits(before)
+    current_visits = visits(after)
+    for place_id, (name, old) in previous_visits.items():
+        if place_id not in current_visits:
+            facts.append(f"Removed {name} on {window(old)}.")
+        elif old != current_visits[place_id][1]:
+            facts.append(f"Moved {name} from {window(old)} to {window(current_visits[place_id][1])}.")
+    for place_id, (name, new) in current_visits.items():
+        if place_id not in previous_visits:
+            facts.append(f"Added {name} on {window(new)}.")
+
+    previous_transfer = next(iter(before.transfers), {})
+    current_transfer = next(iter(after.transfers), {})
+    for key, label in (("day", "Airport transfer date"), ("airport", "Return airport"),
+                       ("leave", "Time to leave for the airport"), ("terminal", "Airport arrival deadline"),
+                       ("flight", "Planned departure time")):
+        old, new = previous_transfer.get(key), current_transfer.get(key)
+        if old != new:
+            facts.append(f"{label} changed from {old or 'unavailable'} to {new or 'unavailable'}.")
+    return facts
+
+
 def _source(source: Source) -> dict:
     return {"label": source.label, "url": source.url}
 
@@ -373,7 +461,9 @@ def result_payload(trip: LiveTrip) -> dict:
         "destination": trip.research.destination.name,
         "country": trip.research.destination.country,
         "timezone": trip.research.destination.timezone,
+        "origin": trip.request.origin,
         "arrival": trip.dates.arrival.isoformat(), "departure": trip.dates.departure.isoformat(),
+        "trip_days": nights + 1, "flexible_dates": not (trip.request.arrival_date and trip.request.departure_date),
         "alternatives": [[a.isoformat(), b.isoformat()] for a, b in trip.dates.alternatives],
         "nights": nights, "base": trip.base_name, "model": trip.model, "checked_at": trip.checked_at,
         "budget": {

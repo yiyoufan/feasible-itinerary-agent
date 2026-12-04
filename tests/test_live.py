@@ -6,7 +6,7 @@ from http.client import HTTPConnection
 from threading import Thread
 from unittest.mock import Mock, patch
 
-from fia.contracts import ClosureEvent, DelayEvent, Interval, RequestError
+from fia.contracts import ClosureEvent, Interval, RequestError
 from fia.llm.outputs import repair_event
 from fia.llm.parley import ParleySettings
 from fia.live.intake import TripRequest, decode_brief, interpret_trip, select_dates
@@ -16,14 +16,17 @@ from fia.web import DemoHandler, DemoServer
 
 
 class LivePlanningTests(unittest.TestCase):
-    def test_spring_break_without_a_range_asks_for_dates_before_calling_parley(self) -> None:
+    def test_spring_break_without_a_range_calls_parley_and_proposes_a_week(self) -> None:
         settings = ParleySettings("https://parley.api.mit.edu/v1", "test-key", "test-model")
-        for text in ("Plan spring break in Guadalajara", "Spring break in March 2027 from March 6, budget $50"):
-            with self.subTest(text=text):
-                transport = Mock()
-                with self.assertRaisesRegex(RequestError, "What are your break travel dates"):
-                    interpret_trip(text, settings, date(2026, 12, 4), transport)
-                transport.assert_not_called()
+        transport = Mock(return_value={"city": "Guadalajara", "origin": "Boston"})
+        today = date(2026, 12, 4)
+        text = "Plan spring break in Guadalajara from Boston."
+        brief = interpret_trip(text, settings, today, transport)
+        transport.assert_called_once()
+        dates = select_dates(brief, today)
+        self.assertEqual(dates.arrival.month, 3)
+        self.assertEqual((dates.departure - dates.arrival).days + 1, 7)
+        self.assertEqual(len(dates.activity_days), 5)
 
     def test_spring_break_with_explicit_dates_uses_the_window(self) -> None:
         raw = {
@@ -35,6 +38,25 @@ class LivePlanningTests(unittest.TestCase):
         self.assertEqual(dates.activity_days, tuple(date(2027, 3, day) for day in range(7, 14)))
         brief = decode_brief({**raw, "activity_days": 3}, "Fly from Boston to Guadalajara for spring break, March 6–14, 2027. Plan three activity days.")
         self.assertEqual(len(select_dates(brief, date(2026, 12, 4)).activity_days), 3)
+
+    def test_trip_length_and_activity_length_are_distinct(self) -> None:
+        raw = {"city": "Bogotá", "origin": "Bogota", "arrival_date": "2027-03-10", "activity_days": 2}
+        today = date(2026, 12, 4)
+        brief = decode_brief(raw, "a march 10 days trip to Bogota", today)
+        self.assertEqual((brief.month, brief.trip_days), ("2027-03", 10))
+        self.assertIsNone(brief.arrival_date)
+        self.assertIsNone(brief.origin)
+        brief = decode_brief({**raw, "origin": "Boston"}, "a march 10 days trip to Bogota\nBoston", today)
+        dates = select_dates(brief, today)
+        self.assertEqual((dates.arrival, dates.departure), (date(2027, 3, 1), date(2027, 3, 10)))
+        self.assertEqual(len(dates.activity_days), 8)
+        local = decode_brief({**raw, "local_only_evidence": "local itinerary only"},
+                             "a March 10-day trip to Bogota, local itinerary only", today)
+        self.assertTrue(local.local_only)
+        self.assertEqual(len(select_dates(local, today).activity_days), 10)
+        full_days = decode_brief({**raw, "origin": "Boston", "arrival_date": None},
+                                 "March ten full activity days in Bogota from Boston", today)
+        self.assertEqual(len(select_dates(full_days, today).activity_days), 10)
 
     def test_live_repair_parser_grounds_reported_closure_in_the_message(self) -> None:
         reply = {"type": "closure", "place": "Guadalajara Regional Museum", "evidence": "closed temporarily"}
@@ -98,9 +120,20 @@ class LivePlanningTests(unittest.TestCase):
         def routes(points, *, driving):
             return {origin: {other: 15 if origin != other else 0 for other in points} for origin in points}, source
 
+        def model_reply(settings, instructions, user_data):
+            prompt = json.loads(user_data)
+            if prompt["text"] == "Example City from Boston":
+                return {"city": "Example City", "origin": "Boston"}
+            if prompt["text"] == "What changed?":
+                return {"type": "review_changes", "highlights": [999, 1, 1]}
+            if prompt["text"] == "30 minutes late":
+                return {"type": "delay", "minutes": 30, "evidence": "30 minutes"}
+            return {"type": "closure", "place": "the museum", "evidence": "closed temporarily"}
+
         with (
             patch("fia.live.planner.route_matrix", side_effect=routes),
-            patch("fia.live.planner.ParleyParser.repair_event", return_value=DelayEvent(30)) as event,
+            patch("fia.llm.parley.chat_completion", side_effect=model_reply) as repair_model,
+            patch("fia.live.intake.chat_completion", side_effect=model_reply) as trip_model,
             patch.object(DemoHandler, "log_message"),
             DemoServer(0, live_settings=settings) as server,
         ):
@@ -109,7 +142,8 @@ class LivePlanningTests(unittest.TestCase):
                 worker = Thread(target=server.serve_forever, daemon=True)
                 worker.start()
                 try:
-                    cookie, initial = self._http(server.server_port, "/api/plan", {"message": "trip"})
+                    cookie, initial = self._http(server.server_port, "/api/plan", {"message": "Example City from Boston"})
+                    trip_model.assert_called_once()
                     pending = initial["state"]["draft"]
                     self.assertIsNone(initial["state"]["approved"])
                     self.assertEqual([len(day["stops"]) for day in pending["trip"]["days"]], [1, 1])
@@ -119,14 +153,24 @@ class LivePlanningTests(unittest.TestCase):
                     self.assertEqual(repaired["transfers"], pending["trip"]["transfers"])
                     self.assertEqual(len(repaired["changes"]), 1)
                     self.assertEqual(change["state"]["approved"]["changes"], [])
+                    self.assertEqual(repair_model.call_count, 1)
+                    repair_context = json.loads(repair_model.call_args.args[2])["itinerary"]
+                    self.assertEqual(repair_context["stops"][0]["name"], "Museum")
+                    self.assertEqual(repair_context["return_transfer"][0]["terminal"], repaired["transfers"][0]["terminal"])
 
-                    event.return_value = ClosureEvent("museum")
+                    _, review = self._http(server.server_port, "/api/repair", {"message": "What changed?"}, cookie)
+                    self.assertEqual(repair_model.call_count, 2)
+                    self.assertEqual(len(review["change_facts"]), 1)
+                    self.assertIn("Moved Museum", review["change_facts"][0])
+                    self.assertEqual(review["state"], change["state"])
+
                     _, wrong_day = self._http(server.server_port, "/api/repair", {
-                        "day": dates.activity_days[1].isoformat(), "message": "museum closed temporarily",
+                        "day": dates.activity_days[1].isoformat(), "message": "the museum closed temporarily",
                     }, cookie, expected_status=422)
                     self.assertIn(dates.activity_days[0].isoformat(), wrong_day["message"])
+                    self.assertEqual(wrong_day["state"], change["state"])
                     _, closure = self._http(server.server_port, "/api/repair", {
-                        "day": dates.activity_days[0].isoformat(), "message": "museum closed temporarily",
+                        "day": dates.activity_days[0].isoformat(), "message": "the museum closed temporarily",
                     }, cookie)
                     closed = closure["state"]["draft"]["trip"]
                     self.assertEqual(closed["days"][0]["stops"], [])
@@ -134,9 +178,65 @@ class LivePlanningTests(unittest.TestCase):
                     self.assertEqual(closed["transfers"], pending["trip"]["transfers"])
                     self.assertEqual(closed["changes"][0]["after"], "Removed · reported closed")
                     self.assertEqual(len(closure["state"]["approved"]["days"][0]["stops"]), 1)
+                    self.assertEqual(repair_model.call_count, 4)
+                    self._http(server.server_port, "/api/approve", {"draft_id": closure["state"]["draft"]["id"]}, cookie)
+                    _, saved_review = self._http(server.server_port, "/api/plan", {"message": "What changed?"}, cookie)
+                    self.assertEqual(trip_model.call_count, 2)
+                    self.assertEqual(len(saved_review["change_facts"]), 1)
+                    self.assertIn("Removed Museum", saved_review["change_facts"][0])
                 finally:
                     server.shutdown()
                     worker.join(5)
+
+    def test_live_website_asks_origin_and_resumes_the_original_ten_day_request(self) -> None:
+        source = Source("Test provider", "https://example.invalid/bogota")
+        city = Destination("Bogotá", "Colombia", 4.71, -74.07, "America/Bogota", source)
+        stops = tuple(Listing(f"stop-{i}", f"Visit {i}", "attraction", (4.71 + i / 1000, -74.07),
+                              (source,), hours="Daily 09:00-18:00") for i in range(8))
+        research = Research(city, stops, (), None, (), None, None, (source,), ())
+        settings = ParleySettings("https://parley.api.mit.edu/v1", "test-key", "test-model")
+        original = "a march 10 days trip to Bogota"
+
+        def routes(points, *, driving):
+            return {key: {other: 15 if key != other else 0 for other in points} for key in points}, source
+
+        def completion(settings, instructions, user_data):
+            payload = json.loads(user_data)
+            if payload["text"] == "What changed?":
+                return {"type": "review_changes", "highlights": []}
+            if payload["text"] == "Boston":
+                self.assertEqual(payload["clarification_field"], "origin")
+                self.assertEqual(payload["earlier_messages"], [original])
+            return {"city": "Bogotá", "origin": "Boston", "activity_days": 2}
+
+        with (
+            patch("fia.live.intake.chat_completion", side_effect=completion) as model,
+            patch("fia.live.planner.research_trip", return_value=research) as providers,
+            patch("fia.live.planner.route_matrix", side_effect=routes),
+            patch.object(DemoHandler, "log_message"),
+            DemoServer(0, live_settings=settings) as server,
+        ):
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                cookie, review = self._http(server.server_port, "/api/plan", {"message": "What changed?"})
+                self.assertIn("isn't an earlier itinerary", review["message"])
+                model.assert_called_once()
+                _, question = self._http(server.server_port, "/api/plan", {"message": original}, cookie)
+                self.assertEqual(question["question"], "origin")
+                self.assertIsNone(question["state"]["draft"])
+                providers.assert_not_called()
+                _, plan = self._http(server.server_port, "/api/plan", {"message": "Boston"}, cookie)
+                self.assertEqual(model.call_count, 3)
+                providers.assert_called_once()
+                self.assertIsNone(plan["state"]["follow_up"])
+                trip = plan["state"]["draft"]["trip"]
+                self.assertEqual((trip["origin"], trip["trip_days"], trip["nights"]), ("Boston", 10, 9))
+                self.assertTrue(trip["flexible_dates"])
+                self.assertEqual([len(day["stops"]) for day in trip["days"]], [1] * 8)
+            finally:
+                server.shutdown()
+                worker.join(5)
 
     def _http(self, port, path, body, cookie="", expected_status=200):
         connection = HTTPConnection("127.0.0.1", port, timeout=5)

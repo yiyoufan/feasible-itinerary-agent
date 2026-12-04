@@ -129,18 +129,18 @@ def chat_completion(settings: ParleySettings, instructions: str, user_data: str)
 
 
 class ParleyParser:
-    def __init__(self, settings: ParleySettings, transport: ParleyTransport = chat_completion) -> None:
+    def __init__(self, settings: ParleySettings, transport: ParleyTransport | None = None) -> None:
         self.settings = settings
-        self.transport = transport
+        self.transport = transport or chat_completion
         system = (_PROMPTS / "system.md").read_text(encoding="utf-8").strip()
         self.prompts = {
             task: system + "\n\n" + (_PROMPTS / f"{task}.md").read_text(encoding="utf-8").strip()
             for task in ("wishlist", "delay", "repair")
         }
 
-    def _extract(self, task: str, text: str) -> object:
+    def _extract(self, task: str, text: str, **context: object) -> object:
         try:
-            return self.transport(self.settings, self.prompts[task], json.dumps({"text": text}, ensure_ascii=False))
+            return self.transport(self.settings, self.prompts[task], json.dumps({"text": text, **context}, ensure_ascii=False))
         except RequestError:
             raise
         except TimeoutError as error:
@@ -154,5 +154,5 @@ class ParleyParser:
     def delay_event(self, text: str) -> DelayEvent:
         return outputs.delay_event(self._extract("delay", text), text)
 
-    def repair_event(self, text: str) -> DelayEvent | ClosureEvent:
-        return outputs.repair_event(self._extract("repair", text), text)
+    def repair_event(self, text: str, **context: object) -> DelayEvent | ClosureEvent | outputs.ChangeReview:
+        return outputs.repair_event(self._extract("repair", text, **context), text)

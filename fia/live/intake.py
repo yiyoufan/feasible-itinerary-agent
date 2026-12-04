@@ -1,6 +1,7 @@
 import calendar
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -11,15 +12,31 @@ from fia.llm.parley import ParleySettings, ParleyTransport, chat_completion
 
 _PROMPT = Path(__file__).resolve().parents[1] / "llm" / "prompts" / "trip.md"
 _DAY = timedelta(days=1)
-_MAX_ACTIVITY_DAYS = 7
+_MESSAGE_LIMIT = 4_000
+_MAX_ACTIVITY_DAYS = 14
 _NAMED_BREAK = re.compile(r"\b(?:(?:spring|winter|summer|fall|autumn|school|easter)\s+break|reading\s+week)\b", re.I)
-_BREAK_QUESTION = "What are your break travel dates? Add both your arrival and departure dates to the trip request."
 _MONTH_WORD = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?"
 _DAY_NUMBER = r"(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?\b"
-_DATE_TEXT = re.compile(rf"\b(?:\d{{4}}[-/]\d{{1,2}}[-/]\d{{1,2}}|\d{{1,2}}/\d{{1,2}}(?:/\d{{2,4}})?|"
+_DATE_TEXT = re.compile(rf"\b(?:\d{{4}}[-/]\d{{1,2}}[-/]\d{{1,2}}|\d{{1,2}}[/-]\d{{1,2}}(?:[/-]\d{{2,4}})?|"
                         rf"{_MONTH_WORD}\s+{_DAY_NUMBER}|{_DAY_NUMBER}\s+(?:of\s+)?{_MONTH_WORD}(?!\w))", re.I)
-_RANGE_JOINER = r"(?:[-–—]|\bto\b|\bthrough\b|\buntil\b)"
-_DURATION_TEXT = re.compile(r"\b(?:\d+|a|an|one|two|three|four|five|six|seven)\s*[- ]\s*(?:(?:full|activity|sightseeing)\s+)?(?:days?|weeks?)\b", re.I)
+_NUMBER_WORDS = {word: number for number, word in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty".split()
+)} | {"a": 1, "an": 1}
+_DURATION = rf"(?P<count>\d+|{'|'.join(_NUMBER_WORDS)})[\s\-–‑]+(?P<kind>(?:(?:full|activity|sightseeing)[ -]+)+)?(?P<unit>days?|weeks?)\b"
+_DURATION_TEXT = re.compile(rf"\b{_DURATION}", re.I)
+_MONTH_DURATION = re.compile(rf"\b(?P<month>{_MONTH_WORD})(?:\s+(?P<year>\d{{4}}))?\s+{_DURATION}", re.I)
+_TRIP_LENGTH = re.compile(r"^\s*(?:(?:long|total)\s+)?(?:trip|vacation|holiday|break|stay|in total)\b", re.I)
+_TRIP_LENGTH_REVISION = re.compile(r"\b(?:make it|make the trip|change it to|change the trip to)\s+$", re.I)
+_ACTIVITY_LENGTH = re.compile(r"^\s*(?:of|for)\s+(?:sightseeing|activities)\b", re.I)
+_LOCAL_REQUEST = re.compile(r"\b(?:already\s+(?:in|at)|live\s+in|local(?:[- ]only| itinerary)|"
+                            r"destination[- ]only|no\s+flights?|skip\s+(?:the\s+)?flights?|activities\s+only)\b", re.I)
+_MONTH_NUMBERS = {name[:3].casefold(): number for number, name in enumerate(calendar.month_name) if name}
+
+
+class TripClarification(RequestError):
+    def __init__(self, field: str, message: str) -> None:
+        super().__init__(message)
+        self.field = field
 
 
 @dataclass(frozen=True)
@@ -42,6 +59,8 @@ class TripRequest:
     rental_total_usd: float | None = None
     must_do: tuple[str, ...] = ()
     interests: tuple[str, ...] = ()
+    trip_days: int | None = None
+    local_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -94,56 +113,101 @@ def _list(value: object, limit: int) -> tuple[str, ...]:
     return tuple(dict.fromkeys(item.strip() for item in value[:limit] if isinstance(item, str) and 0 < len(item.strip()) <= 100))
 
 
-def _has_date_range(text: str) -> bool:
-    dates = list(_DATE_TEXT.finditer(text))
-    if len(dates) >= 2:
-        return True
-    if not dates:
-        return False
-    match = dates[0]
-    return bool(
-        re.match(rf"\s*{_RANGE_JOINER}\s*{_DAY_NUMBER}", text[match.end():], re.I)
-        or re.search(rf"\b{_DAY_NUMBER}\s*{_RANGE_JOINER}\s*$", text[:match.start()], re.I)
-    )
+def _duration_days(match: re.Match[str]) -> int:
+    count = match["count"].casefold()
+    # Only comparisons against the supported limits matter for very large counts.
+    amount = int(count[:5]) if count.isdecimal() else _NUMBER_WORDS[count]
+    return amount * (7 if match["unit"].casefold().startswith("week") else 1)
 
 
-def decode_brief(value: object, text: str) -> TripRequest:
+def _name_key(value: str) -> str:
+    return "".join(char for char in unicodedata.normalize("NFD", value.casefold()) if not unicodedata.combining(char))
+
+
+def _lengths(value: dict, text: str) -> tuple[int | None, int | None]:
+    durations = list(_DURATION_TEXT.finditer(text))
+    trip_lengths, activity_lengths, other_lengths = [], [], []
+    for match in durations:
+        amount = _duration_days(match)
+        trailing = text[match.end():]
+        if _TRIP_LENGTH.match(trailing) or (not match["kind"] and _TRIP_LENGTH_REVISION.search(text[:match.start()])):
+            trip_lengths.append(amount)
+        elif match["kind"] or _ACTIVITY_LENGTH.match(trailing):
+            activity_lengths.append(amount)
+        else:
+            other_lengths.append(amount)
+    trip_days = value.get("trip_days")
+    if trip_lengths:
+        trip_days = trip_lengths[-1]
+    elif type(trip_days) is not int or trip_days not in other_lengths:
+        loose_length = _MONTH_DURATION.search(text)
+        trip_days = _duration_days(loose_length) if loose_length and not loose_length["kind"] else None
+    activity_days = activity_lengths[-1] if activity_lengths else value.get("activity_days")
+    if not activity_lengths and (trip_days is not None or not durations):
+        activity_days = None
+    return trip_days, activity_days if type(activity_days) is int else None
+
+
+def decode_brief(value: object, text: str, today: date | None = None) -> TripRequest:
     if not isinstance(value, dict):
-        raise RequestError("I couldn't read the trip request. Try including your destination and travel dates.")
+        raise RequestError("I couldn't read the trip request. Try including your destination and trip length.")
     city = _string(value.get("city"), 100)
     if not city:
-        raise RequestError("Which city would you like to visit?")
+        raise TripClarification("destination", "Which city would you like to visit?")
     country = _string(value.get("country_code"), 8).upper()
     month = _string(value.get("month"), 7)
+    arrival, departure = _date(value.get("arrival_date")), _date(value.get("departure_date"))
+    reference = today or date.today()
+    month_with_duration = _MONTH_DURATION.search(text)
+    if month_with_duration:
+        # “March 10 days” supplies a month and a duration, not March 10 as an arrival date.
+        if not _DATE_TEXT.search(_DURATION_TEXT.sub(" ", text)):
+            arrival = departure = None
+        number = _MONTH_NUMBERS[month_with_duration["month"][:3].casefold()]
+        year = int(month_with_duration["year"]) if month_with_duration["year"] else reference.year + (number < reference.month)
+        month = f"{year:04d}-{number:02d}"
+    if not (month or arrival or departure) and re.search(r"\bspring\s+break\b", text, re.I):
+        month = f"{reference.year + (reference.month > 3):04d}-03"
     if month:
         _date(f"{month}-01")
-    origin = _string(value.get("origin"), 100) or None
-    arrival, departure = _date(value.get("arrival_date")), _date(value.get("departure_date"))
-    named_break = _NAMED_BREAK.search(text) is not None
-    if named_break and (arrival is None or departure is None or not _has_date_range(text)):
-        raise RequestError(_BREAK_QUESTION)
+    origin = _string(value.get("origin"), 100)
+    origin_key = _name_key(origin)
+    if origin and (origin_key == _name_key(city) or not re.search(rf"(?<!\w){re.escape(origin_key)}(?!\w)", _name_key(text))):
+        origin = ""
+    local_evidence = _string(value.get("local_only_evidence"), 200)
+    local_only = bool(local_evidence and local_evidence.casefold() in text.casefold() and _LOCAL_REQUEST.search(local_evidence))
+    if local_only:
+        origin = ""
     weekdays = value.get("arrival_weekdays")
     arrivals = tuple(dict.fromkeys(day for day in weekdays if _weekday(day))) if isinstance(weekdays, list) else ()
     departure_weekday = value.get("departure_weekday")
     departure_time = _string(value.get("departure_time"), 5)
     amounts = {float((match[1] or match[2]).replace(",", "")) for match in _DOLLARS.finditer(text)}
-    days = value.get("activity_days")
-    if arrival is not None and departure is not None and (days is None or (named_break and not _DURATION_TEXT.search(text))):
-        days = (departure - arrival).days + (-1 if origin else 1)
-    if type(days) is int and not 1 <= days <= _MAX_ACTIVITY_DAYS:
-        raise RequestError("Choose between one and seven activity days for this trip.")
+    trip_days, days = _lengths(value, text)
+    if days is None and trip_days is None and _NAMED_BREAK.search(text) and not (arrival and departure):
+        trip_days = 7
+    travel_days = 2 if origin else 0
+    if trip_days is not None and not 1 <= trip_days <= _MAX_ACTIVITY_DAYS + travel_days:
+        raise RequestError(f"This planner supports up to {_MAX_ACTIVITY_DAYS + travel_days} calendar days for this trip.")
+    if days is None:
+        if trip_days is not None:
+            days = trip_days - travel_days
+        elif arrival is not None and departure is not None:
+            days = (departure - arrival).days + 1 - travel_days
+    if days is not None and not 1 <= days <= _MAX_ACTIVITY_DAYS:
+        raise RequestError(f"Choose dates with one to {_MAX_ACTIVITY_DAYS} full activity days, allowing for any travel days.")
     must_do = tuple(item for item in _list(value.get("must_do"), 8) if item.casefold() in text.casefold())
     return TripRequest(
         city=city,
         country_code=country if re.fullmatch(r"[A-Z]{2}", country) else "",
-        origin=origin,
+        origin=origin or None,
         month=month or None,
         arrival_date=arrival,
         departure_date=departure,
         arrival_weekdays=arrivals,
         departure_weekday=departure_weekday if _weekday(departure_weekday) else None,
         departure_time=_quoted_time(departure_time, text),
-        activity_days=days if type(days) is int else 2,
+        activity_days=days if days is not None else 2,
         nature_day=value.get("nature_day") is True,
         rental_car=value.get("rental_car") is True,
         hotel_near_transit=value.get("hotel_near_transit") is True,
@@ -152,36 +216,51 @@ def decode_brief(value: object, text: str) -> TripRequest:
         rental_total_usd=_budget(value.get("rental_total_usd"), amounts),
         must_do=must_do,
         interests=_list(value.get("interests"), 5),
+        trip_days=trip_days,
+        local_only=local_only,
     )
 
 
-def interpret_trip(
-    text: str, settings: ParleySettings, today: date, transport: ParleyTransport = chat_completion
-) -> TripRequest:
-    if not 0 < len(text.strip()) <= 4_000:
-        raise RequestError("Describe your trip in 4,000 characters or fewer.")
-    if _NAMED_BREAK.search(text) and not _has_date_range(text):
-        raise RequestError(_BREAK_QUESTION)
-    payload = json.dumps({"text": text.strip(), "today": today.isoformat()}, ensure_ascii=False)
+def trip_completion(
+    text: str, settings: ParleySettings, today: date, transport: ParleyTransport | None = None, *,
+    earlier_messages: tuple[str, ...] = (), clarification_field: str | None = None,
+    comparison: dict | None = None,
+) -> dict:
+    if not 0 < len(text.strip()) <= _MESSAGE_LIMIT:
+        raise RequestError(f"Describe your trip in {_MESSAGE_LIMIT:,} characters or fewer.")
+    payload = json.dumps({
+        "text": text.strip(), "today": today.isoformat(), "earlier_messages": earlier_messages,
+        "clarification_field": clarification_field, "comparison": comparison,
+    }, ensure_ascii=False)
     try:
-        result = transport(settings, _PROMPT.read_text(encoding="utf-8"), payload)
+        result = (transport or chat_completion)(settings, _PROMPT.read_text(encoding="utf-8"), payload)
     except RequestError:
         raise
     except (OSError, ValueError) as error:
         raise RequestError("Parley could not read the trip brief. Try again.") from error
-    return decode_brief(result, text)
+    if not isinstance(result, dict):
+        raise RequestError("Parley returned an invalid trip response. Try again.")
+    return result
+
+
+def interpret_trip(text: str, settings: ParleySettings, today: date, transport: ParleyTransport | None = None) -> TripRequest:
+    return decode_brief(trip_completion(text, settings, today, transport), text, today)
 
 
 def select_dates(request: TripRequest, today: date) -> TripDates:
     flight = bool(request.origin)
     minimum_span = request.activity_days + (1 if flight else -1)
+    exact_span = request.trip_days - 1 if request.trip_days is not None else None
+    if exact_span is not None and exact_span < minimum_span:
+        raise RequestError("The trip length leaves too few full activity days after travel. Adjust the trip length or activity days.")
+    span = exact_span if exact_span is not None else minimum_span
     if request.arrival_date:
         starts = [request.arrival_date]
+    elif request.departure_date and (exact_span is not None or not request.month):
+        starts = [request.departure_date - timedelta(days=span)]
     elif request.month:
         year, month = map(int, request.month.split("-"))
         starts = [date(year, month, day) for day in range(1, calendar.monthrange(year, month)[1] + 1)]
-    elif request.departure_date:
-        starts = [request.departure_date - timedelta(days=minimum_span)]
     else:
         starts = [today + timedelta(days=offset) for offset in range(1, 15)]
 
@@ -189,15 +268,20 @@ def select_dates(request: TripRequest, today: date) -> TripDates:
     for start in starts:
         if start < today or (request.arrival_weekdays and start.weekday() not in request.arrival_weekdays):
             continue
-        earliest_end = start + timedelta(days=minimum_span)
+        earliest_end = start + timedelta(days=span)
         if request.departure_date:
             end = request.departure_date
+        elif exact_span is not None:
+            end = earliest_end
         elif request.departure_weekday is not None:
             # A travel weekend must use the next specified return weekday, even when it is too short.
-            end = start + timedelta(days=(request.departure_weekday - start.weekday()) % 7)
+            week = start if span < 7 else earliest_end
+            end = week + timedelta(days=(request.departure_weekday - week.weekday()) % 7)
         else:
             end = earliest_end
-        if end < earliest_end or (end - start).days > _MAX_ACTIVITY_DAYS + 1:
+        if end < earliest_end or (end - start).days > _MAX_ACTIVITY_DAYS - 1 + (2 if flight else 0):
+            continue
+        if exact_span is not None and end != earliest_end:
             continue
         if request.departure_weekday is not None and end.weekday() != request.departure_weekday:
             continue

@@ -1,4 +1,5 @@
 import re
+from dataclasses import dataclass
 
 from fia.contracts import ClosureEvent, DelayConfirmationRequired, DelayEvent, RequestError
 from fia.llm.duration import grounded_duration_minutes
@@ -10,6 +11,25 @@ _DELAY_QUESTIONS = {
     "unsupported_event": "This demo repairs delays. How late are you running?",
 }
 _URL_CONTINUATION = frozenset("/?&=%+#_~:@-$")
+_REVIEW_QUESTION = re.compile(r"\s*(?:what\s+(?:has\s+)?changed|what\s+(?:did\s+you\s+change|are\s+the\s+changes))[?.!\s]*", re.I)
+_REPAIR_QUESTIONS = {
+    "weather": "Which visit is closed, or how long are you delayed? The schedule checks the available forecast when it previews a repair.",
+    "trip_dates": "Use the trip request to change the trip dates, travel origin, or bookings.",
+    "unconfirmed_closure": "Has the venue confirmed the closure? Name the scheduled stop once you know it is closed.",
+}
+
+
+@dataclass(frozen=True)
+class ChangeReview:
+    highlights: tuple[int, ...]
+
+
+def change_review(reply: dict, text: str) -> ChangeReview | None:
+    if reply.get("type") != "review_changes" and not _REVIEW_QUESTION.fullmatch(text):
+        return None
+    choices = reply.get("highlights")
+    highlights = tuple(item for item in choices if type(item) is int and item >= 1) if isinstance(choices, list) else ()
+    return ChangeReview(highlights)
 
 
 def wishlist_entries(reply: object, text: str) -> tuple[str, ...]:
@@ -60,9 +80,12 @@ def delay_event(reply: object, text: str) -> DelayEvent:
     return event
 
 
-def repair_event(reply: object, text: str) -> DelayEvent | ClosureEvent:
+def repair_event(reply: object, text: str) -> DelayEvent | ClosureEvent | ChangeReview:
     if not isinstance(reply, dict):
         raise RequestError("The repair parser returned an invalid response.")
+    review = change_review(reply, text)
+    if review is not None:
+        return review
     kind = reply.get("type")
     if kind == "delay":
         return delay_event({key: value for key, value in reply.items() if key != "type"}, text)
@@ -72,6 +95,9 @@ def repair_event(reply: object, text: str) -> DelayEvent | ClosureEvent:
         raise RequestError("Preview one change at a time. Which delay or closed stop should I handle first?")
     if reply == {"type": "unsupported"}:
         raise RequestError("Live repairs handle delays and reported closures. Enter a delay or name the closed stop.")
+    reason = reply.get("reason")
+    if kind == "unsupported" and isinstance(reason, str) and reason in _REPAIR_QUESTIONS:
+        raise RequestError(_REPAIR_QUESTIONS[reason])
     if kind == "closure" and set(reply) == {"type", "place", "evidence"}:
         place, evidence = reply["place"], reply["evidence"]
         if (

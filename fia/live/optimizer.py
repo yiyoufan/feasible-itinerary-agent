@@ -84,6 +84,8 @@ def _ortools(data: TripData, places: tuple[Place, ...], required: frozenset[str]
 
 def optimize_day(data: TripData, places: tuple[Place, ...], required: frozenset[str]) -> tuple[Plan, str]:
     baseline = schedule(places, data, required)
+    if len(places) <= 1:
+        return baseline, "Greedy"
     try:
         candidate = _ortools(data, places, required)
     except ImportError:
