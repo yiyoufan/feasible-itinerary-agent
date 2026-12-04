@@ -70,8 +70,8 @@ def _transfer_violations(stops: list[Stop], data: TripData) -> list[Violation]:
             ))
         previous_id, previous_end = stop.place_id, stop.end
 
-    if bounds.end - previous_end < data.transfer_time(previous_id, data.origin_id):
-        violations.append(Violation("RETURN_TOO_LATE", previous_id, "The return to the hotel runs past the end of the day."))
+    if bounds.end - previous_end < data.transfer_time(previous_id, data.destination_id):
+        violations.append(Violation("RETURN_TOO_LATE", previous_id, "The final transfer runs past the end of the day."))
     return violations
 
 
@@ -102,8 +102,9 @@ def _repair_violations(
         (stop for stop in repair.previous.stops if stop.day == repair.clock.day),
         key=lambda stop: stop.start,
     )
-    if [stop.place_id for stop in original_today] != [stop.place_id for stop in today]:
-        violations.append(Violation("REPAIR_ORDER_CHANGED", None, "A delay repair must keep today's visits in order."))
+    expected_order = [stop.place_id for stop in original_today if stop.place_id not in repair.removed_place_ids]
+    if expected_order != [stop.place_id for stop in today]:
+        violations.append(Violation("REPAIR_ORDER_CHANGED", None, "The repair must keep the remaining visits in their original order."))
 
     upcoming = next((stop for stop in today if stop.start > repair.clock.minute), None)
     if upcoming is not None:
@@ -111,5 +112,5 @@ def _repair_violations(
         if upcoming.start < earliest:
             name = data.places[upcoming.place_id].name
             available = clock_time(earliest) if earliest < 24 * 60 else "after midnight"
-            violations.append(Violation("DELAY_TRANSFER", upcoming.place_id, f"The delay puts the earliest arrival at {name} at {available}."))
+            violations.append(Violation("DELAY_TRANSFER", upcoming.place_id, f"From the current location, the earliest arrival at {name} is {available}."))
     return violations

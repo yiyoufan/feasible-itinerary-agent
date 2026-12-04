@@ -10,7 +10,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from fia.contracts import DelayEvent, RequestError
+from fia.contracts import ClosureEvent, DelayEvent, RequestError
 from fia.llm import outputs
 
 
@@ -135,7 +135,7 @@ class ParleyParser:
         system = (_PROMPTS / "system.md").read_text(encoding="utf-8").strip()
         self.prompts = {
             task: system + "\n\n" + (_PROMPTS / f"{task}.md").read_text(encoding="utf-8").strip()
-            for task in ("wishlist", "delay")
+            for task in ("wishlist", "delay", "repair")
         }
 
     def _extract(self, task: str, text: str) -> object:
@@ -153,3 +153,6 @@ class ParleyParser:
 
     def delay_event(self, text: str) -> DelayEvent:
         return outputs.delay_event(self._extract("delay", text), text)
+
+    def repair_event(self, text: str) -> DelayEvent | ClosureEvent:
+        return outputs.repair_event(self._extract("repair", text), text)

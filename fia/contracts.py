@@ -62,11 +62,17 @@ class DelayEvent:
 
 
 @dataclass(frozen=True)
+class ClosureEvent:
+    place: str
+
+
+@dataclass(frozen=True)
 class RepairContext:
     previous: Plan
     clock: DemoClock
     location_id: str
     departure: int
+    removed_place_ids: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

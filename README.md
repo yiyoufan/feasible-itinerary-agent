@@ -9,6 +9,26 @@ Source plan: *Feasible ItineraryAgent — Plan + Repair* (HODLHack, MIT 15.773, 
 - [Team workflow](docs/WORKFLOW.md): roles, build order, git and CI rules, definition of done
 - [Decisions](docs/DECISIONS.md): dated log of rule changes
 
+## Run the live travel planner
+
+Use the repository's git-ignored `.env` to set `PARLEY_BASE_URL`, `PARLEY_API_KEY`, and `PARLEY_MODEL` to the values from MIT Parley. Then start the live website from this directory.
+
+```powershell
+.\.venv\Scripts\python.exe -m fia.web --live --port 8001
+```
+
+If you need to rebuild the repository environment, run `py -m venv .venv` and `.\.venv\Scripts\python.exe -m pip install -r requirements-live.txt`. The live app can also run on Python without OR-Tools using its deterministic scheduler.
+
+Open [http://127.0.0.1:8001](http://127.0.0.1:8001), choose **Try Guadalajara**, and select **Research my trip**. The site parses the travel brief with the configured Parley model. The server dynamically searches Wikivoyage, checks Wikipedia and OpenStreetMap when available, and gets recent route estimates and historical weather. Each proposed visit and stay links to its source. The live mode uses no built-in attraction catalog.
+
+The planner selects dates that leave enough full days, tests walking and driving routes with the itinerary verifier, and shows the research gaps. It displays hotel candidates and date-specific search links for flights, rooms, and rentals. The budget shows your spending limits. Availability, supplier prices, and fees require confirmation at the booking source. Historical weather is shown separately from any date-specific forecast.
+
+Save an itinerary and select an activity day to preview a delay or report a closure. A closure preview removes an upcoming optional stop, keeps the other dates and airport transfer intact, and awaits approval. The report applies to the selected date. Trips and repair drafts are kept in memory for that browser session. The public data endpoints are suitable for light prototype traffic.
+
+To edit live behavior, use [trip.md](fia/llm/prompts/trip.md) for trip extraction and [intake.py](fia/live/intake.py) for date and duration rules. Spring break and other named school breaks require a date range. [system.md](fia/llm/prompts/system.md) and [repair.md](fia/llm/prompts/repair.md) form the live repair prompt. [planner.py](fia/live/planner.py) routes the repair to its tool, [tools.py](fia/tools.py) verifies the candidate, and [research.py](fia/live/research.py) makes the web provider calls. The Lisbon demo uses its own [delay prompt](fia/llm/prompts/delay.md).
+
+Run the six-city website check with `.\.venv\Scripts\python.exe -m fia.live.smoke`. The test calls the configured Parley API and live sources. It checks Guadalajara, Bogotá, Lima, Buenos Aires, Santiago, and Rio de Janeiro, including a saved Guadalajara itinerary and delay repair.
+
 ## Run the local Lisbon demo
 
 Run the server from the `feasible-itinerary-agent` folder with Python 3.10 or newer. If your PowerShell terminal opens in the parent folder, first run `Set-Location .\feasible-itinerary-agent`. The demo uses the standard library and runs offline.

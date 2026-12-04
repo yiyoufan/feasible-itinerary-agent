@@ -2,6 +2,12 @@
 
 Dated entries for rule and scope changes. Newest first. Add an entry in the same PR as the change.
 
+## 2026-12-04: Live research milestone
+
+- The `--live` website builds trips from live public sources and uses the configured Parley model to extract travel constraints. It uses OR-Tools when installed and checks the result with the itinerary verifier.
+- Hotel suggestions and date-specific offer-search links appear beside explicit budget caps. A cap does not establish a supplier quote. Historical weather stays distinct from forecasts.
+- The existing Lisbon fixture remains available for regression tests and the offline demo.
+
 ## 2026-12-04: Parley Chat Completions client
 
 - The local server can opt into Parley's documented Chat Completions format with `--parser parley`. That mode reads `.env` or process environment settings and uses the configured API model ID.

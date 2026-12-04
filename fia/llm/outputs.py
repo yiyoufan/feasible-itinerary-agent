@@ -1,4 +1,6 @@
-from fia.contracts import DelayConfirmationRequired, DelayEvent, RequestError
+import re
+
+from fia.contracts import ClosureEvent, DelayConfirmationRequired, DelayEvent, RequestError
 from fia.llm.duration import grounded_duration_minutes
 
 
@@ -56,3 +58,27 @@ def delay_event(reply: object, text: str) -> DelayEvent:
     if "confirmation" in reply:
         raise DelayConfirmationRequired(event)
     return event
+
+
+def repair_event(reply: object, text: str) -> DelayEvent | ClosureEvent:
+    if not isinstance(reply, dict):
+        raise RequestError("The repair parser returned an invalid response.")
+    kind = reply.get("type")
+    if kind == "delay":
+        return delay_event({key: value for key, value in reply.items() if key != "type"}, text)
+    if reply == {"type": "closure", "reason": "missing_place"}:
+        raise RequestError("Which scheduled stop is closed?")
+    if reply == {"type": "clarify", "reason": "multiple_events"}:
+        raise RequestError("Preview one change at a time. Which delay or closed stop should I handle first?")
+    if reply == {"type": "unsupported"}:
+        raise RequestError("Live repairs handle delays and reported closures. Enter a delay or name the closed stop.")
+    if kind == "closure" and set(reply) == {"type", "place", "evidence"}:
+        place, evidence = reply["place"], reply["evidence"]
+        if (
+            isinstance(place, str) and 0 < len(place.strip()) <= 140 and place.strip().casefold() in text.casefold()
+            and isinstance(evidence, str) and evidence.strip().casefold() in text.casefold()
+            and re.search(r"\b(?:closed|closure|shut(?:\s+down)?|cerrad[oa])\b", evidence, re.I)
+        ):
+            return ClosureEvent(place.strip())
+        raise RequestError("Name the scheduled stop and say that it is closed.")
+    raise RequestError("The repair parser returned an invalid response.")

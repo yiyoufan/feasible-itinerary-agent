@@ -28,7 +28,7 @@ def _find_slot(
 ) -> int | None:
     previous_id, previous_end = data.origin_id, bounds.start
     for following in (*stops, None):
-        next_id = following.place_id if following else data.origin_id
+        next_id = following.place_id if following else data.destination_id
         next_start = following.start if following else bounds.end
         earliest = previous_end + data.transfer_time(previous_id, place.id)
         latest_end = next_start - data.transfer_time(place.id, next_id)

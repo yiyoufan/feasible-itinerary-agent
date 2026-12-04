@@ -1,18 +1,20 @@
 import argparse
 import json
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
+from datetime import date
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from secrets import token_urlsafe
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 
 from fia.actions import ApprovalError, DelayConfirmation, TripSession
 from fia.contracts import ClarificationRequired, RequestError, VerifiedPlan, clock_time
 from fia.data import TripData, load_lisbon
 from fia.llm import TextParser
 from fia.llm.parley import ParleyParser, ParleySettings
+from fia.live.planner import LiveTrip, plan_live, repair_live, result_payload
 from fia.pipeline import ItineraryPipeline
 
 
@@ -21,6 +23,8 @@ STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/live.css": ("live.css", "text/css; charset=utf-8"),
+    "/live.js": ("live.js", "text/javascript; charset=utf-8"),
 }
 SESSION_COOKIE = "fia_session"
 MAX_BODY_BYTES = 24_576
@@ -82,15 +86,36 @@ def _state(session: TripSession) -> dict:
     }
 
 
+@dataclass(frozen=True)
+class LiveDraft:
+    id: str
+    trip: LiveTrip
+
+
 class WebSession:
-    def __init__(self, pipeline: ItineraryPipeline) -> None:
-        self.trip = TripSession(pipeline)
+    def __init__(self, pipeline: ItineraryPipeline | None) -> None:
+        self.trip = TripSession(pipeline) if pipeline is not None else None
+        self.approved_live: LiveTrip | None = None
+        self.draft_live: LiveDraft | None = None
         self.lock = Lock()
+
+    def state(self) -> dict:
+        if self.trip is not None:
+            return _state(self.trip)
+        draft = self.draft_live
+        return {
+            "parser_mode": "live",
+            "approved": result_payload(self.approved_live) if self.approved_live else None,
+            "draft": {"id": draft.id, "trip": result_payload(draft.trip)} if draft else None,
+        }
 
 
 class DemoServer(ThreadingHTTPServer):
-    def __init__(self, port: int, data: TripData | None = None, *, parser: TextParser | None = None) -> None:
-        self.pipeline = ItineraryPipeline(data if data is not None else load_lisbon(), parser=parser)
+    def __init__(self, port: int, data: TripData | None = None, *, parser: TextParser | None = None,
+                 live_settings: ParleySettings | None = None) -> None:
+        self.pipeline = None if live_settings else ItineraryPipeline(data if data is not None else load_lisbon(), parser=parser)
+        self.live_settings = live_settings
+        self.research_slots = BoundedSemaphore(2)
         self.sessions: dict[str, WebSession] = {}
         self.sessions_lock = Lock()
         super().__init__(("127.0.0.1", port), DemoHandler)
@@ -115,11 +140,13 @@ class DemoHandler(BaseHTTPRequestHandler):
         path = self.path.partition("?")[0]
         if path in STATIC_FILES:
             name, content_type = STATIC_FILES[path]
+            if path == "/" and self.server.live_settings is not None:
+                name = "live.html"
             self._respond(HTTPStatus.OK, (FRONTEND / name).read_bytes(), content_type)
         elif path == "/api/session":
             record, cookie = self._session()
             with record.lock:
-                self._json(HTTPStatus.OK, {"state": _state(record.trip)}, cookie)
+                self._json(HTTPStatus.OK, {"state": record.state()}, cookie)
         else:
             self._json(HTTPStatus.NOT_FOUND, {"message": "Page not found."})
 
@@ -143,8 +170,11 @@ class DemoHandler(BaseHTTPRequestHandler):
 
         record, cookie = self._session()
         with record.lock:
-            status, result = self._act(path, payload, record.trip)
-            result["state"] = _state(record.trip)
+            if record.trip is not None:
+                status, result = self._act(path, payload, record.trip)
+            else:
+                status, result = self._act_live(path, payload, record)
+            result["state"] = record.state()
             self._json(status, result, cookie)
 
     def _local_host(self) -> bool:
@@ -222,6 +252,42 @@ class DemoHandler(BaseHTTPRequestHandler):
                 "violations": [asdict(violation) for violation in error.violations],
             }
 
+    def _act_live(self, path: str, payload: dict, session: WebSession) -> tuple[HTTPStatus, dict]:
+        try:
+            settings = self.server.live_settings
+            if path == "/api/plan":
+                if not self.server.research_slots.acquire(blocking=False):
+                    return HTTPStatus.SERVICE_UNAVAILABLE, {"message": "Live research is busy. Try again shortly."}
+                try:
+                    session.draft_live = None
+                    trip = plan_live(_text(payload, "message"), settings)
+                finally:
+                    self.server.research_slots.release()
+                session.draft_live = LiveDraft(token_urlsafe(18), trip)
+                return HTTPStatus.OK, {}
+            if path == "/api/repair":
+                if session.approved_live is None:
+                    raise ApprovalError("Save the itinerary before previewing a repair.")
+                try:
+                    day = date.fromisoformat(_text(payload, "day"))
+                except ValueError as error:
+                    raise RequestError("Select an activity date for the repair.") from error
+                session.draft_live = None
+                trip = repair_live(session.approved_live, day, _text(payload, "message"), settings)
+                if not trip.changes:
+                    return HTTPStatus.OK, {"message": "The current schedule still fits this delay."}
+                session.draft_live = LiveDraft(token_urlsafe(18), trip)
+                return HTTPStatus.OK, {}
+            draft = session.draft_live
+            if draft is None or draft.id != _text(payload, "draft_id"):
+                raise ApprovalError("This draft is no longer available. Create a new preview.")
+            session.approved_live = draft.trip
+            session.draft_live = None
+            return HTTPStatus.OK, {"message": "Trip saved in this session."}
+        except RequestError as error:
+            status = HTTPStatus.CONFLICT if isinstance(error, ApprovalError) else HTTPStatus.UNPROCESSABLE_ENTITY
+            return status, {"message": str(error), "violations": [asdict(v) for v in error.violations]}
+
     def _json(self, status: HTTPStatus, payload: dict, cookie: str | None = None) -> None:
         self._respond(status, json.dumps(payload).encode("utf-8"), "application/json", cookie)
 
@@ -242,16 +308,19 @@ def main() -> None:
     options = argparse.ArgumentParser(description="Serve the local Lisbon itinerary demo.")
     options.add_argument("--port", type=int, default=8000, help="Local HTTP port (default: 8000)")
     options.add_argument("--parser", choices=("fixture", "parley"), default="fixture", help="Input parser (default: fixture)")
+    options.add_argument("--live", action="store_true", help="Run the live online research planner with Parley")
     args = options.parse_args()
     parser = None
-    if args.parser == "parley":
+    settings = None
+    if args.parser == "parley" or args.live:
         try:
             settings = ParleySettings.from_environment(FRONTEND.parent / ".env")
         except ValueError as error:
             options.error(str(error))
-        parser = ParleyParser(settings)
+        if not args.live:
+            parser = ParleyParser(settings)
 
-    with DemoServer(args.port, parser=parser) as server:
+    with DemoServer(args.port, parser=parser, live_settings=settings if args.live else None) as server:
         print(f"Open http://127.0.0.1:{server.server_port} in your browser.", flush=True)
         try:
             server.serve_forever()

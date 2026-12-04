@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#112728">
+    <meta name="description" content="Build a trip from live place, route, and weather research.">
+    <title>Feasible Itinerary Agent</title>
+    <link rel="stylesheet" href="/style.css">
+    <link rel="stylesheet" href="/live.css">
+    <script src="/live.js" defer></script>
+  </head>
+  <body class="live-site">
+    <header class="masthead">
+      <div class="shell masthead-inner">
+        <div class="brand"><span class="brand-mark" aria-hidden="true"></span>Feasible Itinerary Agent</div>
+        <span class="mode">Live research</span>
+      </div>
+    </header>
+    <main class="shell live-main">
+      <section class="live-intro" aria-labelledby="title">
+        <div>
+          <h1 id="title">Plan a trip you can check</h1>
+          <p>Tell us where you want to go, what matters, and when you need to be back. See the places, transfers, and costs behind your plan.</p>
+        </div>
+        <form id="trip-form" class="card live-form">
+          <div class="live-field-head">
+            <label for="brief">Your trip request</label>
+            <button type="button" class="button button-secondary" id="load-example">Try Guadalajara</button>
+          </div>
+          <textarea id="brief" name="message" rows="5" maxlength="4000" required placeholder="A February weekend in Guadalajara. One day downtown, one day in nature, and a Sunday flight home."></textarea>
+          <button type="submit" class="button button-primary" id="plan-button">Research my trip</button>
+        </form>
+      </section>
+      <noscript><p>Enable JavaScript to build your trip.</p></noscript>
+      <div id="live-feedback" class="feedback" aria-live="polite" tabindex="-1" hidden></div>
+      <section id="trip-results" aria-live="polite" aria-label="Trip results" hidden></section>
+      <footer>Place and routing data includes <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>. <a href="https://www.openstreetmap.org/fixthemap">Fix the map</a>.</footer>
+    </main>
+  </body>
+</html>

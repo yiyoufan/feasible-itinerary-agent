@@ -1,0 +1,41 @@
+.live-main { padding-top: clamp(1.25rem, 3.5vw, 3rem); }
+.live-intro { display: grid; grid-template-columns: 1fr 1.15fr; align-items: start; gap: clamp(1rem, 4vw, 3.5rem); margin-bottom: 1.6rem; }
+.live-intro > div { padding-top: .9rem; }
+.live-intro p { max-width: 32rem; color: var(--muted); }
+.live-form { gap: .7rem; }
+.live-field-head, .trip-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: .5rem .85rem; }
+.live-form textarea { min-height: 7rem; }
+.live-form > .button { justify-self: start; }
+.trip-head { border-top: 1px solid var(--edge); margin-bottom: 1rem; padding-top: 1.2rem; }
+.trip-head h2 { font-size: clamp(1.5rem, 3vw, 2.2rem); }
+.trip-head .status { display: inline-block; vertical-align: .2rem; margin-left: .5rem; }
+.trip-head .hint { margin-top: .25rem; }
+.live-grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); align-items: start; gap: 1rem; }
+.live-stack { display: grid; min-width: 0; gap: 1rem; }
+.live-card { display: grid; gap: .7rem; }
+.live-card-header { display: flex; flex-wrap: wrap; gap: .3rem .7rem; align-items: baseline; justify-content: space-between; }
+.live-card-header .hint { text-align: right; }
+.live-rows { margin: 0; padding: 0; list-style: none; }
+.live-rows li { padding-block: .6rem; }
+.live-rows li + li { border-top: 1px solid var(--edge); }
+.live-stop { display: grid; grid-template-columns: minmax(5.9rem, auto) minmax(0, 1fr); gap: .45rem .7rem; }
+.live-stop h3, .live-rows p { overflow-wrap: anywhere; }
+.live-stop .hint, .live-rows .hint { margin-top: .2rem; }
+.live-links { display: flex; flex-wrap: wrap; gap: .2rem .75rem; margin-top: .15rem; }
+.live-site a { color: #1c604f; text-underline-offset: .15em; }
+.live-links a { font-size: .875rem; }
+.live-warnings { display: grid; gap: .3rem; margin: 0; padding-left: 1.15rem; color: #674421; font-size: .875rem; }
+.live-issues { margin-bottom: 1rem; background: #fffdf7; }
+.live-weather { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .5rem; }
+.live-weather strong { font-size: 1.18rem; display: block; }
+.live-repair { margin-top: 1rem; }
+.live-repair form { grid-template-columns: minmax(9rem, .6fr) minmax(0, 1fr) auto; align-items: end; }
+.live-repair select { width: 100%; min-width: 0; padding: .6rem .7rem; font: inherit; border: 1px solid #a8bab4; border-radius: .55rem; background: #fbfdfc; }
+@media (max-width: 49rem) {
+  .live-intro, .live-grid { grid-template-columns: minmax(0, 1fr); }
+  .live-intro > div { padding-top: 0; }
+}
+@media (max-width: 36rem) {
+  .live-stop, .live-repair form { grid-template-columns: minmax(0, 1fr); }
+  .live-card-header .hint { text-align: left; }
+}

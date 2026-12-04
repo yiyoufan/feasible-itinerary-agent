@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from fia.contracts import Change, DelayEvent, Notice, Place, RequestError, VerifiedPlan
 from fia.data import TripData
 from fia.data.catalog import Catalog
-from fia.repair import shift_today
+from fia.repair import remove_closed_visit, shift_today
 from fia.solver import schedule
 from fia.verifier import verify_itinerary
 
@@ -90,3 +90,13 @@ class ItineraryTools:
             if before != after
         )
         return VerifiedPlan(candidate, approved.must_do_ids, approved.notices, changes, delay_minutes=event.minutes)
+
+    def preview_closure(self, approved: VerifiedPlan, place_id: str) -> VerifiedPlan:
+        if place_id in approved.must_do_ids:
+            name = self.data.places[place_id].name
+            raise RequestError(f"{name} is a must-do. Choose another date or revise the must-do before removing it.")
+        candidate, context = remove_closed_visit(approved.plan, self.data, place_id)
+        violations = verify_itinerary(candidate, self.data, approved.must_do_ids, context)
+        if violations:
+            raise RequestError("Removing this stop would leave a conflict in the remaining itinerary.", violations=violations)
+        return VerifiedPlan(candidate, approved.must_do_ids, approved.notices)

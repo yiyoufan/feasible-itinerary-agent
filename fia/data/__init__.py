@@ -23,6 +23,11 @@ class TripData:
     sample_wishlist: str
     sample_must_do: str
     sample_delay: str
+    end_id: str | None = None
+
+    @property
+    def destination_id(self) -> str:
+        return self.end_id or self.origin_id
 
     def transfer_time(self, origin: str, destination: str) -> int:
         return self.travel[origin][destination] + TRANSFER_BUFFER_MINUTES
