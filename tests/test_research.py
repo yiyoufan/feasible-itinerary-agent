@@ -3,6 +3,7 @@ import unittest
 from io import BytesIO
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 
 from fia.live import research
 from fia.live.research import Destination, Source
@@ -18,6 +19,14 @@ def _json(value: dict) -> bytes:
 
 def _http_error(code: int) -> HTTPError:
     return HTTPError("https://example.test", code, "error", {}, BytesIO())
+
+
+class OfficialLinkTests(unittest.TestCase):
+    def test_marked_dead_wiki_link_is_not_rendered_as_an_official_site(self) -> None:
+        url = "https://example.test/finish-line"
+        for annotation in ("{{dead link|December 2020}}", quote("{{dead link|December 2020}}", safe="")):
+            self.assertIsNone(research.public_url(url + annotation))
+        self.assertEqual(research.public_url(url + "?q=finish%20line"), url + "?q=finish%20line")
 
 
 @patch("fia.live.research.time.sleep")

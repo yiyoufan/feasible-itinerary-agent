@@ -17,6 +17,53 @@ from fia.web import DemoHandler, DemoServer, WebSession
 
 
 class LivePlanningTests(unittest.TestCase):
+    def test_daily_lunch_and_four_free_days_appear_without_overlapping_visits_or_travel(self) -> None:
+        today = date(2026, 12, 4)
+        arrive = today + timedelta(days=7)
+        depart = arrive + timedelta(days=6)
+        request = TripRequest("Guadalajara", origin="Boston", arrival_date=arrive, departure_date=depart, activity_days=1)
+        source = Source("Test provider", "https://example.test/guide")
+        city = Destination("Guadalajara", "Mexico", 20.67, -103.35, "UTC", source)
+        places = tuple(Listing(str(i), f"Landmark {i}", "attraction", (20.67 + i * .001, -103.35), (source,))
+                       for i in range(1, 7))
+        research = Research(city, places, (), None, (), None, None, (source,), ())
+
+        def routes(points, *, driving):
+            return {a: {b: 0 if a == b else 2 for b in points} for a in points}, source
+
+        with patch("fia.live.planner.route_matrix", side_effect=routes):
+            trip = result_payload(make_plan(request, select_dates(request, today), research, "test"))
+        day = trip["days"][0]
+        lunch = next(block for block in day["free_time"] if block["label"] == "Lunch break")
+        self.assertEqual((lunch["start"], lunch["end"]), ("12:30", "13:30"))
+        self.assertNotIn("restaurant", lunch)
+        self.assertIn("lunch+restaurants+near", lunch["search"])
+        self.assertTrue(any(block["start"] >= lunch["end"] for block in day["stops"]))
+        self.assertTrue(all(block["end"] <= lunch["start"] or block["start"] >= lunch["end"]
+                            for block in (*day["stops"], *day["legs"])))
+        self.assertEqual([item["day"] for item in trip["open_days"] if item["label"] == "Free day"],
+                         [(arrive + timedelta(days=offset)).isoformat() for offset in range(2, 6)])
+
+    def test_lunch_suggests_only_a_nearby_restaurant_open_for_a_full_meal(self) -> None:
+        today = date(2026, 12, 4)
+        source = Source("Test provider", "https://example.test/guide")
+        city = Destination("Guadalajara", "Mexico", 20.67, -103.35, "UTC", source)
+        restaurant = Listing("open", "Nearby kitchen", "dining", (20.671, -103.35), (source,),
+                             mapped_hours="Sa 12:40-15:00", cuisine="Mexican")
+        dining = (replace(restaurant, id="closed", coordinates=city.coordinates, mapped_hours="Sa 13:00-13:15"),
+                  replace(restaurant, id="unknown", coordinates=city.coordinates, mapped_hours=None),
+                  replace(restaurant, id="far", coordinates=(20.69, -103.35)), restaurant)
+        research = Research(city, (), (), None, (), None, None, (source,), (), dining)
+        request = TripRequest("Guadalajara", activity_days=1)
+        trip = result_payload(make_plan(request, select_dates(request, today), research, "test"))
+        lunch = next(block for block in trip["days"][0]["free_time"] if block["kind"] == "lunch")
+        choice = lunch["restaurant"]
+        self.assertEqual(choice["name"], "Nearby kitchen")
+        self.assertEqual((choice["meal_start"], choice["meal_end"]), ("12:40", "13:20"))
+        self.assertEqual(choice["walk_minutes"], 3)
+        self.assertEqual(choice["sources"][0]["url"], source.url)
+        self.assertEqual(parse_qs(urlsplit(choice["directions"]).query)["travelmode"], ["walking"])
+
     def test_named_restaurant_and_hotel_search_occupancy_in_trip_result(self) -> None:
         today = date(2026, 12, 4)
         text = "Guadalajara for one activity day, four adults and two rooms. Include dinner at Lunar Garden 2099."
