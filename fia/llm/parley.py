@@ -12,6 +12,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from fia.contracts import ClosureEvent, DelayEvent, RequestError
 from fia.llm import outputs
+from fia.live.progress import checkpoint
 
 
 _PROMPTS = Path(__file__).with_name("prompts")
@@ -89,6 +90,7 @@ def _chat_url(base_url: str) -> str:
 
 
 def chat_completion(settings: ParleySettings, instructions: str, user_data: str) -> object:
+    checkpoint()
     payload = {
         "model": settings.model,
         "messages": [
