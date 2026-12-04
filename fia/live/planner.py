@@ -219,32 +219,27 @@ def _day_trip(day: date, label: str, candidates: tuple[Listing, ...], required: 
                    stay_index, journeys=journeys)
 
 
-def _matches(stays: tuple[LiveStay, ...], required: tuple[str, ...]) -> tuple[dict[int, list[Listing]], list[str]]:
-    matches = {index: [] for index in range(len(stays))}
-    missing = []
-    listings = [(index, place) for index, stay in enumerate(stays) for place in (*stay.research.places, *stay.research.excursions)]
+def _matches(stays: tuple[LiveStay, ...], required: tuple[str, ...]) -> dict[str, tuple[int, Listing] | None]:
+    matches = {}
+    listings = [(index, place) for index, stay in enumerate(stays)
+                for place in (*stay.research.places, *stay.research.excursions, *stay.research.dining)]
     for name in required:
         normalized_name = normalized(name)
         exact = [(i, p) for i, p in listings if normalized(p.name) == normalized_name]
         close = [(i, p) for i, p in listings if len(normalized_name) >= 7 and f" {normalized_name} " in f" {normalized(p.name)} "]
         options = exact or close
-        if options and len({p.id for _, p in options}) == 1:
-            index, place = options[0]
-            if place not in matches[index]:
-                matches[index].append(place)
-        else:
-            missing.append(name)
-    return matches, missing
+        matches[name] = options[0] if options and len({(i, p.id) for i, p in options}) == 1 else None
+    return matches
 
 
 def _search(text: str) -> str:
     return "https://www.google.com/search?" + urlencode({"q": text})
 
 
-def booking_url(name: str, stay: LiveStay) -> str:
+def booking_url(name: str, stay: LiveStay, request: TripRequest) -> str:
     return "https://www.booking.com/searchresults.html?" + urlencode({
         "ss": f"{name}, {stay.research.destination.name}", "checkin": stay.dates.checkin.isoformat(),
-        "checkout": stay.dates.checkout.isoformat(), "group_adults": 1, "no_rooms": 1,
+        "checkout": stay.dates.checkout.isoformat(), "group_adults": request.hotel_adults, "no_rooms": request.hotel_rooms,
     })
 
 
@@ -398,8 +393,12 @@ def make_plan(request: TripRequest, dates: TripDates, research: Research | tuple
                       for area in areas)
     windows = split_stays(tuple(RoutePlace(area.destination.name, area.destination.country_code) for area in areas), dates)
     stays = tuple(LiveStay(window, area, _hotel_options(area, request)) for window, area in zip(windows, areas, strict=True))
-    required, missing = _matches(stays, request.must_do)
-    warnings = [f'Required stop "{name}" needs a confirmed location.' for name in missing]
+    required = {index: {} for index in range(len(stays))}
+    for match in _matches(stays, request.must_do).values():
+        if match is not None:
+            index, place = match
+            required[index][place.id] = place
+    warnings = []
     days = []
     visited: dict[str, set[str]] = {}
     nature_at = next((index for index in reversed(range(len(stays))) if any(
@@ -412,7 +411,8 @@ def make_plan(request: TripRequest, dates: TripDates, research: Research | tuple
             warnings.append(f"{name} has historical weather context. A forecast is needed closer to travel.")
         if not stay.hotels:
             warnings.append(f"{name} uses the city center as a provisional base. The live sources returned no mapped hotel.")
-        planned, problems = _plan_stay(stay, index, request, required[index], index == nature_at, visited.setdefault(name, set()))
+        planned, problems = _plan_stay(stay, index, request, list(required[index].values()), index == nature_at,
+                                       visited.setdefault(name, set()))
         days.extend(planned)
         warnings.extend(f"{name}. {problem}" for problem in problems)
 
@@ -735,13 +735,13 @@ def _listing_payload(item: Listing) -> dict:
     return {"name": item.name, "website": item.website, "map": _map_link(item), "sources": [_source(s) for s in item.sources]}
 
 
-def _stays_payload(stay: LiveStay) -> dict:
+def _stays_payload(stay: LiveStay, request: TripRequest) -> dict:
     hotels = []
     research = stay.research
     for hotel in stay.hotels:
         transit = min(research.transit, key=lambda stop: distance_km(hotel.coordinates, stop.coordinates), default=None)
         proximity = f"{round(distance_km(hotel.coordinates, transit.coordinates) * 1000)} m straight-line to {transit.name}" if transit else None
-        hotels.append({**_listing_payload(hotel), "rates": booking_url(hotel.name, stay), "transit": proximity,
+        hotels.append({**_listing_payload(hotel), "rates": booking_url(hotel.name, stay, request), "transit": proximity,
                        "transit_map": _map_link(transit) if transit else None, "budget_listing": hotel.budget})
     return {
         "destination": research.destination.name, "country": research.destination.country, "timezone": research.destination.timezone,
@@ -814,7 +814,9 @@ def _local_legs(day: LiveDay, stay: LiveStay) -> list[dict]:
         end_name, end_point = points[right]
         allowance = day.data.transfer_time(left, right)
         leaves = stops[index].start - allowance if index < len(stops) else stops[-1].end
-        options = [{"label": f"{journey.mode} directions", "url": directions(start_point, end_point, mode)}]
+        directions_label = {"walking": "Walking directions", "transit": "Transit directions", "driving": "Driving directions"}[mode]
+        route = {"label": directions_label, "url": directions(start_point, end_point, mode)}
+        options = []
         if mode in {"walking", "driving"} and journey.mode != "Rental car":
             options.append({"label": "Check public transport", "url": directions(start_point, end_point, "transit")})
         elif mode == "transit":
@@ -824,7 +826,7 @@ def _local_legs(day: LiveDay, stay: LiveStay) -> list[dict]:
             "start": clock_time(leaves), "end": clock_time(leaves + allowance),
             "mode": journey.mode, "distance_km": round(journey.kilometers, 2), "distance_kind": journey.distance_kind,
             "minutes": journey.minutes, "allow_minutes": allowance, "detail": journey.detail,
-            "source": _source(journey.source) if journey.source else None, "options": options,
+            "route": route, "options": options,
         })
     return legs
 
@@ -882,7 +884,15 @@ def _day_payload(day: LiveDay, stay: LiveStay) -> dict:
 
 
 def result_payload(trip: LiveTrip) -> dict:
-    stays = [_stays_payload(stay) for stay in trip.stays]
+    stays = [_stays_payload(stay, trip.request) for stay in trip.stays]
+    scheduled = {(day.stay_index, stop.place_id) for day in trip.days for stop in day.plan.plan.stops}
+    scheduled.update((day.stay_index, day.excursion.id) for day in trip.days if day.excursion)
+    unplanned = []
+    for name, match in _matches(trip.stays, trip.request.must_do).items():
+        if match is None:
+            unplanned.append({"name": name, "reason": "Could not verify this place in the available sources."})
+        elif (match[0], match[1].id) not in scheduled:
+            unplanned.append({"name": name, "reason": "Found this place, but the itinerary could not fit it within the trip constraints."})
     nights = max(0, (trip.dates.departure - trip.dates.arrival).days)
     hotel_limit = trip.request.hotel_nightly_usd
     rental_limit = trip.request.rental_total_usd
@@ -895,6 +905,8 @@ def result_payload(trip: LiveTrip) -> dict:
         "trip_days": nights + 1, "flexible_dates": not (trip.request.arrival_date and trip.request.departure_date),
         "alternatives": [[a.isoformat(), b.isoformat()] for a, b in trip.dates.alternatives],
         "nights": nights, "base": trip.base_name, "model": trip.model, "checked_at": trip.checked_at,
+        "hotel_occupancy": {"adults": trip.request.hotel_adults, "rooms": trip.request.hotel_rooms},
+        "unplanned_requested_stops": unplanned,
         "budget": {
             "hotel_nightly_cap": hotel_limit, "hotel_cap": round(hotel_limit * nights, 2) if hotel_limit is not None else None,
             "rental_cap": rental_limit, "quoted_total": None,

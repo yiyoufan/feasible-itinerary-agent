@@ -557,7 +557,7 @@ def _corroborate(city: Destination, venues: list[Listing], request: TripRequest)
         if checked:
             updates[candidate.id] = checked
     confirmed = [updates.get(p.id, p) for p in venues]
-    known = {normalized(p.name) for p in venues if p.category in {"attraction", "nature"}}
+    known = {normalized(p.name) for p in venues if p.category in {"attraction", "nature", "dining"}}
     for name in [value for value in request.must_do if normalized(value) not in known][:4]:
         candidate = Listing("lookup:" + normalized(name), name, "attraction", None, ())
         try:
