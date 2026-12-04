@@ -1,5 +1,5 @@
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
@@ -24,6 +24,7 @@ class TripData:
     sample_must_do: str
     sample_delay: str
     end_id: str | None = None
+    breaks: dict[date, tuple[Interval, ...]] = field(default_factory=dict)
 
     @property
     def destination_id(self) -> str:
@@ -31,6 +32,18 @@ class TripData:
 
     def transfer_time(self, origin: str, destination: str) -> int:
         return self.travel[origin][destination] + TRANSFER_BUFFER_MINUTES
+
+    def earliest_arrival(self, day: date, start: int, duration: int) -> int:
+        for pause in self.breaks.get(day, ()):
+            if pause.overlaps(start, start + duration):
+                start = pause.end
+        return start + duration
+
+    def latest_departure(self, day: date, end: int, duration: int) -> int:
+        for pause in reversed(self.breaks.get(day, ())):
+            if pause.overlaps(end - duration, end):
+                end = pause.start
+        return end - duration
 
 
 def _minute(time: str) -> int:

@@ -3,19 +3,208 @@ import unittest
 from dataclasses import replace
 from datetime import date, timedelta
 from http.client import HTTPConnection
-from threading import Thread
+from threading import Event, Thread
+from time import monotonic, sleep
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 from fia.contracts import ClosureEvent, Interval, RequestError
 from fia.llm.outputs import repair_event
 from fia.llm.parley import ParleySettings
 from fia.live.intake import TripRequest, decode_brief, interpret_trip, select_dates
 from fia.live.planner import make_plan, opening_windows, repair_live, result_payload
+from fia.live.progress import checkpoint
 from fia.live.research import Destination, Listing, Research, Source, guide_listings, merge_listings
-from fia.web import DemoHandler, DemoServer
+from fia.web import DemoHandler, DemoServer, WebSession
 
 
 class LivePlanningTests(unittest.TestCase):
+    def test_generation_progress_cancel_keeps_draft_and_allows_retry(self) -> None:
+        today = date.today()
+        source = Source("Test provider", "https://example.test/guide")
+        settings = ParleySettings("https://parley.api.mit.edu/v1", "test-key", "test-model")
+
+        def trip(city):
+            request = TripRequest(city, activity_days=1)
+            research = Research(Destination(city, "Test Country", 20.67, -103.35, "UTC", source),
+                                (), (), None, (), None, None, (source,), ())
+            return make_plan(request, select_dates(request, today), research, "test")
+
+        prior, replacement = trip("Guadalajara"), trip("Boston")
+        researching, release, worker_stopped = Event(), Event(), Event()
+        attempts = 0
+
+        def plan(*args):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return prior
+            checkpoint("research")
+            if attempts == 2:
+                researching.set()
+                try:
+                    self.assertTrue(release.wait(5))
+                    checkpoint("schedule")
+                finally:
+                    worker_stopped.set()
+            checkpoint("verify")
+            return replacement
+
+        with (patch("fia.web.plan_live", side_effect=plan), patch("fia.web.trip_completion", return_value={"city": "Guadalajara"}),
+              patch.object(DemoHandler, "log_message"), DemoServer(0, live_settings=settings) as server):
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            port = server.server_port
+
+            def read(path):
+                connection = HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    connection.request("GET", path, headers={"Cookie": cookie})
+                    return json.load(connection.getresponse())
+                finally:
+                    connection.close()
+
+            try:
+                cookie, original = self._http(port, "/api/plan", {"message": "Plan Guadalajara"})
+                draft_id = original["state"]["draft"]["id"]
+                action = {"action": "/api/plan", "input": {"message": "Plan a different trip"}}
+                _, started = self._http(port, "/api/generation", action, cookie, expected_status=202)
+                job_id = started["job"]["id"]
+                self.assertTrue(researching.wait(5))
+                active = read("/api/session")
+                self.assertEqual(active["job"]["stage"], "research")
+                self.assertEqual(active["state"]["draft"]["id"], draft_id)
+                self._http(port, "/api/approve", {"draft_id": draft_id}, cookie, expected_status=409)
+                _, cancelled = self._http(port, "/api/generation/cancel", {"id": job_id}, cookie)
+                self.assertEqual(cancelled["job"]["status"], "cancelled")
+                self.assertEqual(cancelled["state"], original["state"])
+                release.set()
+                self.assertTrue(worker_stopped.wait(5))
+                self.assertEqual(read("/api/generation")["job"]["status"], "cancelled")
+                self._http(port, "/api/generation", action, cookie, expected_status=202)
+                deadline = monotonic() + 5
+                while (finished := read("/api/generation"))["job"]["status"] == "running" and monotonic() < deadline:
+                    sleep(.01)
+                self.assertTrue(finished["job"]["ok"], finished)
+                self.assertEqual(finished["state"]["draft"]["trip"]["destination"], "Boston")
+                self.assertEqual(finished["job"]["stage"], "verify")
+            finally:
+                release.set()
+                server.shutdown()
+                worker.join(5)
+
+    def test_daily_lunch_and_four_free_days_appear_without_overlapping_visits_or_travel(self) -> None:
+        today = date(2026, 12, 4)
+        arrive = today + timedelta(days=7)
+        depart = arrive + timedelta(days=6)
+        request = TripRequest("Guadalajara", origin="Boston", arrival_date=arrive, departure_date=depart, activity_days=1)
+        source = Source("Test provider", "https://example.test/guide")
+        city = Destination("Guadalajara", "Mexico", 20.67, -103.35, "UTC", source)
+        places = tuple(Listing(str(i), f"Landmark {i}", "attraction", (20.67 + i * .001, -103.35), (source,))
+                       for i in range(1, 7))
+        research = Research(city, places, (), None, (), None, None, (source,), ())
+
+        def routes(points, *, driving):
+            return {a: {b: 0 if a == b else 2 for b in points} for a in points}, source
+
+        with patch("fia.live.planner.route_matrix", side_effect=routes):
+            trip = result_payload(make_plan(request, select_dates(request, today), research, "test"))
+        day = trip["days"][0]
+        lunch = next(block for block in day["free_time"] if block["label"] == "Lunch break")
+        self.assertEqual((lunch["start"], lunch["end"]), ("12:30", "13:30"))
+        self.assertNotIn("restaurant", lunch)
+        self.assertIn("lunch+restaurants+near", lunch["search"])
+        self.assertTrue(any(block["start"] >= lunch["end"] for block in day["stops"]))
+        self.assertTrue(all(block["end"] <= lunch["start"] or block["start"] >= lunch["end"]
+                            for block in (*day["stops"], *day["legs"])))
+        self.assertEqual([item["day"] for item in trip["open_days"] if item["label"] == "Free day"],
+                         [(arrive + timedelta(days=offset)).isoformat() for offset in range(2, 6)])
+
+    def test_lunch_suggests_only_a_nearby_restaurant_open_for_a_full_meal(self) -> None:
+        today = date(2026, 12, 4)
+        source = Source("Test provider", "https://example.test/guide")
+        city = Destination("Guadalajara", "Mexico", 20.67, -103.35, "UTC", source)
+        restaurant = Listing("open", "Nearby kitchen", "dining", (20.671, -103.35), (source,),
+                             mapped_hours="Sa 12:40-15:00", cuisine="Mexican")
+        dining = (replace(restaurant, id="closed", coordinates=city.coordinates, mapped_hours="Sa 13:00-13:15"),
+                  replace(restaurant, id="unknown", coordinates=city.coordinates, mapped_hours=None),
+                  replace(restaurant, id="far", coordinates=(20.69, -103.35)), restaurant)
+        research = Research(city, (), (), None, (), None, None, (source,), (), dining)
+        request = TripRequest("Guadalajara", activity_days=1)
+        trip = result_payload(make_plan(request, select_dates(request, today), research, "test"))
+        lunch = next(block for block in trip["days"][0]["free_time"] if block["kind"] == "lunch")
+        choice = lunch["restaurant"]
+        self.assertEqual(choice["name"], "Nearby kitchen")
+        self.assertEqual((choice["meal_start"], choice["meal_end"]), ("12:40", "13:20"))
+        self.assertEqual(choice["walk_minutes"], 3)
+        self.assertEqual(choice["sources"][0]["url"], source.url)
+        self.assertEqual(parse_qs(urlsplit(choice["directions"]).query)["travelmode"], ["walking"])
+
+    def test_named_restaurant_and_hotel_search_occupancy_in_trip_result(self) -> None:
+        today = date(2026, 12, 4)
+        text = "Guadalajara for one activity day, four adults and two rooms. Include dinner at Lunar Garden 2099."
+        request = decode_brief({"city": "Guadalajara", "must_do": ["Lunar Garden 2099"]}, text, today)
+        source = Source("Test provider", "https://example.test/guide")
+        city = Destination("Guadalajara", "Mexico", 20.67, -103.35, "UTC", source)
+        hotel = Listing("hotel", "Central Hotel", "hotel", city.coordinates, (source,))
+        research = Research(city, (), (hotel,), None, (), None, None, (source,), ())
+        result = result_payload(make_plan(request, select_dates(request, today), research, "test"))
+        params = parse_qs(urlsplit(result["hotels"][0]["rates"]).query)
+        self.assertEqual(result["hotel_occupancy"], {"adults": 4, "rooms": 2})
+        self.assertEqual((params["group_adults"], params["no_rooms"]), (["4"], ["2"]))
+        self.assertEqual(result["unplanned_requested_stops"], [
+            {"name": "Lunar Garden 2099", "reason": "Could not verify this place in the available sources."},
+        ])
+
+    def test_boston_library_to_finish_line_links_to_the_single_walking_leg(self) -> None:
+        today = date(2026, 12, 4)
+        source = Source("OSRM matrix", "https://example.test/table/v1/driving/full-day")
+        city = Destination("Boston", "United States", 42.34935, -71.07835, "UTC", source)
+        library = Listing("library", "Boston Public Library", "attraction", (42.34933, -71.07816), (source,))
+        finish = Listing("finish", "Marathon Finish Line", "attraction", (42.34979, -71.07848), (source,))
+        request = TripRequest("Boston", activity_days=1, must_do=(library.name, finish.name))
+        research = Research(city, (library, finish), (), None, (), None, None, (source,), ())
+
+        def routes(points, *, driving):
+            return {a: {b: 0 if a == b else 1 if a == "base" and b == "library" else 3 for b in points}
+                    for a in points}, source
+
+        with patch("fia.live.planner.route_matrix", side_effect=routes):
+            day = result_payload(make_plan(request, select_dates(request, today), research, "test"))["days"][0]
+        leg = next(leg for leg in day["legs"] if (leg["from"], leg["to"]) == (library.name, finish.name))
+        self.assertEqual(leg["route"]["label"], "Walking directions")
+        url = urlsplit(leg["route"]["url"])
+        self.assertEqual((url.netloc, url.path), ("www.google.com", "/maps/dir/"))
+        self.assertEqual(parse_qs(url.query), {
+            "api": ["1"], "origin": ["42.34933,-71.07816"], "destination": ["42.34979,-71.07848"], "travelmode": ["walking"],
+        })
+        self.assertEqual(day["routing_source"]["url"], source.url)
+
+    def test_rejected_boston_request_disables_previous_guadalajara_save_until_resumed(self) -> None:
+        today = date.today()
+        source = Source("Test provider", "https://example.test/guide")
+        research = Research(Destination("Guadalajara", "Mexico", 20.67, -103.35, "UTC", source),
+                            (), (), None, (), None, None, (source,), ())
+        request = TripRequest("Guadalajara", activity_days=1)
+        trip = make_plan(request, select_dates(request, today), research, "test")
+        session = WebSession(None)
+        handler = Mock()
+        handler.server.research_slots.acquire.return_value = True
+
+        def act(path, payload):
+            return DemoHandler._act_live(handler, path, payload, session)[0]
+
+        with (patch("fia.web.trip_completion", side_effect=[{"city": "Guadalajara"}, {"city": "Boston", "trip_days": 15}]),
+              patch("fia.web.plan_live", return_value=trip)):
+            self.assertEqual(act("/api/plan", {"message": "Guadalajara for one activity day"}), 200)
+            draft_id = session.version_id()
+            self.assertEqual(act("/api/plan", {"message": "A mandatory 15-day trip to Boston"}), 422)
+        self.assertTrue(session.state()["previous_result_only"])
+        self.assertEqual(session.state()["draft"]["trip"]["destination"], "Guadalajara")
+        self.assertEqual(act("/api/approve", {"draft_id": draft_id}), 409)
+        self.assertEqual(act("/api/resume", {"version_id": draft_id}), 200)
+        self.assertEqual(act("/api/approve", {"draft_id": draft_id}), 200)
+
     def test_spring_break_without_a_range_calls_parley_and_proposes_a_week(self) -> None:
         settings = ParleySettings("https://parley.api.mit.edu/v1", "test-key", "test-model")
         transport = Mock(return_value={"city": "Guadalajara", "origin": "Boston"})

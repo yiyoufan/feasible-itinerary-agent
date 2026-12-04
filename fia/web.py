@@ -3,6 +3,7 @@ import json
 import os
 import time
 from collections import deque
+from copy import copy
 from dataclasses import asdict, dataclass
 from datetime import date
 from http import HTTPStatus
@@ -10,7 +11,7 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from secrets import token_urlsafe
-from threading import BoundedSemaphore, Lock
+from threading import BoundedSemaphore, Lock, Thread
 
 from fia.actions import ApprovalError, DelayConfirmation, TripSession
 from fia.contracts import ClarificationRequired, RequestError, VerifiedPlan, clock_time
@@ -19,7 +20,8 @@ from fia.llm import TextParser
 from fia.llm.outputs import ChangeReview, change_review
 from fia.llm.parley import ParleyParser, ParleySettings
 from fia.live.intake import TripClarification, decode_brief, trip_completion
-from fia.live.planner import LiveTrip, compare_trips, plan_live, repair_live, result_payload
+from fia.live.planner import LiveTrip, compare_trips, plan_live, rental_change_facts, repair_live, result_payload
+from fia.live.progress import GenerationCancelled, checkpoint, generation_progress
 from fia.live.revisions import apply_revision, read_revision
 from fia.pipeline import ItineraryPipeline
 
@@ -36,6 +38,8 @@ SESSION_COOKIE = "fia_session"
 MAX_BODY_BYTES = 24_576
 POST_PATHS = {"/api/plan", "/api/repair", "/api/revise", "/api/approve"}
 MODEL_PATHS = {"/api/plan", "/api/repair", "/api/revise"}  # actions that call Parley; usage limits apply
+PROGRESS_STAGES = ("read", "research", "schedule", "verify")
+_LIVE_RESULT_FIELDS = ("approved_live", "approved_id", "draft_live", "previous_live", "pending_messages", "follow_up", "previous_result_only")
 
 
 def _text(payload: dict, key: str, default: str | None = None) -> str:
@@ -101,6 +105,20 @@ class LiveDraft:
     kind: str = "plan"  # "plan", "repair" or "revision"
 
 
+@dataclass
+class GenerationJob:
+    id: str
+    action: str
+    stage: str = "read"
+    status: str = "running"
+    response: dict | None = None
+    ok: bool = False
+
+    def snapshot(self) -> dict:
+        return {"id": self.id, "action": self.action, "stage": self.stage, "status": self.status,
+                "response": self.response, "ok": self.ok}
+
+
 class WebSession:
     def __init__(self, pipeline: ItineraryPipeline | None) -> None:
         self.trip = TripSession(pipeline) if pipeline is not None else None
@@ -110,6 +128,8 @@ class WebSession:
         self.previous_live: LiveTrip | None = None
         self.pending_messages: tuple[str, ...] = ()
         self.follow_up: dict[str, str] | None = None
+        self.previous_result_only = False
+        self.generation: GenerationJob | None = None
         self.lock = Lock()
 
     def version_id(self) -> str | None:
@@ -126,6 +146,9 @@ class WebSession:
             "draft": {"id": draft.id, "kind": draft.kind, "trip": result_payload(draft.trip)} if draft else None,
             "version_id": self.version_id(),
             "follow_up": self.follow_up,
+            "previous_result_only": self.previous_result_only,
+            "rental_changes": rental_change_facts(draft.baseline, draft.trip)
+            if draft and draft.baseline and draft.kind in {"repair", "revision"} else [],
             "can_compare": bool(draft.baseline if draft else self.previous_live),
         }
 
@@ -197,6 +220,7 @@ class DemoServer(ThreadingHTTPServer):
         self.pipeline = None if live_settings else ItineraryPipeline(data if data is not None else load_lisbon(), parser=parser)
         self.live_settings = live_settings
         self.research_slots = BoundedSemaphore(2)
+        self.generation_slots = BoundedSemaphore(4)
         self.sessions: dict[str, WebSession] = {}
         self.sessions_lock = Lock()
         # Hostnames a public deployment answers to, e.g. "myapp.onrender.com". Empty = local only.
@@ -235,7 +259,15 @@ class DemoHandler(BaseHTTPRequestHandler):
         elif path == "/api/session":
             record, cookie = self._session()
             with record.lock:
-                self._json(HTTPStatus.OK, {"state": record.state()}, cookie)
+                payload = {"state": record.state()}
+                if record.generation and record.generation.status == "running":
+                    payload["job"] = record.generation.snapshot()
+            self._json(HTTPStatus.OK, payload, cookie)
+        elif path == "/api/generation" and self.server.live_settings is not None:
+            record, cookie = self._session()
+            with record.lock:
+                payload = self._generation_payload(record)
+            self._json(HTTPStatus.OK, payload, cookie)
         else:
             self._json(HTTPStatus.NOT_FOUND, {"message": "Page not found."})
 
@@ -243,7 +275,8 @@ class DemoHandler(BaseHTTPRequestHandler):
         if not self._allowed_host():
             return
         path = self.path.partition("?")[0]
-        if path not in POST_PATHS:
+        live_paths = {"/api/resume", "/api/generation", "/api/generation/cancel"}
+        if path not in POST_PATHS and not (self.server.live_settings is not None and path in live_paths):
             self._json(HTTPStatus.NOT_FOUND, {"message": "Action not found."})
             return
         origin = self.headers.get("Origin")
@@ -267,12 +300,89 @@ class DemoHandler(BaseHTTPRequestHandler):
 
         record, cookie = self._session()
         with record.lock:
-            if record.trip is not None:
+            if path == "/api/generation":
+                status, result = self._start_generation(record, payload)
+            elif path == "/api/generation/cancel":
+                status, result = self._cancel_generation(record, payload)
+            elif record.generation and record.generation.status == "running":
+                status, result = HTTPStatus.CONFLICT, {"message": "Wait for the current request or cancel it first."}
+            elif record.trip is not None:
                 status, result = self._act(path, payload, record.trip)
             else:
                 status, result = self._act_live(path, payload, record)
-            result["state"] = record.state()
-            self._json(status, result, cookie)
+            if path not in {"/api/generation", "/api/generation/cancel"}:
+                result["state"] = record.state()
+        self._json(status, result, cookie)
+
+    @staticmethod
+    def _generation_payload(session: WebSession) -> dict:
+        job = session.generation
+        result = {"job": job.snapshot() if job else None}
+        if job is None or job.status != "running":
+            result["state"] = session.state()
+        return result
+
+    def _start_generation(self, session: WebSession, payload: dict) -> tuple[HTTPStatus, dict]:
+        action, inputs = payload.get("action"), payload.get("input")
+        if not isinstance(action, str) or action not in MODEL_PATHS or not isinstance(inputs, dict):
+            return HTTPStatus.BAD_REQUEST, {"message": "Choose a planning or revision request."}
+        if session.generation and session.generation.status == "running":
+            return HTTPStatus.CONFLICT, self._generation_payload(session)
+        if not self.server.generation_slots.acquire(blocking=False):
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"message": "Live research is busy. Try again shortly."}
+        refusal = self.server.limiter.allow(self._client_id())
+        if refusal is not None:
+            self.server.generation_slots.release()
+            return HTTPStatus.TOO_MANY_REQUESTS, {"message": refusal}
+        job = GenerationJob(token_urlsafe(18), action)
+        staged = copy(session)
+        session.generation = job
+        try:
+            Thread(target=self._run_generation, args=(session, staged, job, inputs), daemon=True).start()
+        except RuntimeError:
+            self.server.generation_slots.release()
+            session.generation = None
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"message": "Could not start this request. Try again."}
+        return HTTPStatus.ACCEPTED, self._generation_payload(session)
+
+    def _run_generation(self, session: WebSession, staged: WebSession, job: GenerationJob, payload: dict) -> None:
+        def publish(stage: str | None) -> None:
+            with session.lock:
+                if job.status != "running":
+                    raise GenerationCancelled()
+                if stage and PROGRESS_STAGES.index(stage) > PROGRESS_STAGES.index(job.stage):
+                    job.stage = stage
+
+        token = generation_progress.set(publish)
+        try:
+            checkpoint()
+            status, response = self._act_live(job.action, payload, staged)
+            with session.lock:
+                if job.status == "running":
+                    for key in _LIVE_RESULT_FIELDS:
+                        setattr(session, key, getattr(staged, key))
+                    job.ok = status < 400
+                    job.response = response
+                    job.status = "finished"
+        except GenerationCancelled:
+            pass
+        except Exception as error:
+            self.log_error("Generation failed (%s)", type(error).__name__)
+            with session.lock:
+                if job.status == "running":
+                    job.response = {"message": "The server could not complete this request. Try again."}
+                    job.status = "finished"
+        finally:
+            generation_progress.reset(token)
+            self.server.generation_slots.release()
+
+    def _cancel_generation(self, session: WebSession, payload: dict) -> tuple[HTTPStatus, dict]:
+        job = session.generation
+        if job is None or job.id != payload.get("id"):
+            return HTTPStatus.CONFLICT, self._generation_payload(session)
+        if job.status == "running":
+            job.status = "cancelled"
+        return HTTPStatus.OK, self._generation_payload(session)
 
     def _allowed_host(self) -> bool:
         """Answer only to our own names: localhost, or the configured public hostnames.
@@ -371,6 +481,15 @@ class DemoHandler(BaseHTTPRequestHandler):
     def _act_live(self, path: str, payload: dict, session: WebSession) -> tuple[HTTPStatus, dict]:
         try:
             settings = self.server.live_settings
+            if path == "/api/resume":
+                if not session.previous_result_only or _text(payload, "version_id") != session.version_id():
+                    raise ApprovalError("This previous result is no longer available. Refresh the itinerary and try again.")
+                session.previous_result_only = False
+                session.pending_messages = ()
+                session.follow_up = None
+                return HTTPStatus.OK, {"message": "You are back to the previous itinerary."}
+            if session.previous_result_only and path != "/api/plan":
+                raise ApprovalError("Return to the previous itinerary before changing or saving it.")
             if path == "/api/plan":
                 message = _text(payload, "message").strip()
                 earlier = () if payload.get("new_trip") is True else session.pending_messages
@@ -385,6 +504,7 @@ class DemoHandler(BaseHTTPRequestHandler):
                 if review is not None:
                     return HTTPStatus.OK, _review_response(review, comparison)
 
+                session.previous_result_only = session.version_id() is not None
                 try:
                     request = decode_brief(reply, "\n".join((*earlier, message)), today)
                 except TripClarification as question:
@@ -401,6 +521,7 @@ class DemoHandler(BaseHTTPRequestHandler):
                 session.draft_live = LiveDraft(token_urlsafe(18), trip, baseline, "plan")
                 session.pending_messages = ()
                 session.follow_up = None
+                session.previous_result_only = False
                 return HTTPStatus.OK, {}
             if path == "/api/repair":
                 selected_day = payload.get("day")
@@ -427,6 +548,8 @@ class DemoHandler(BaseHTTPRequestHandler):
             session.draft_live = None
             return HTTPStatus.OK, {"message": "Trip saved in this session."}
         except RequestError as error:
+            if path == "/api/plan" and session.version_id() is not None:
+                session.previous_result_only = True
             status = HTTPStatus.CONFLICT if isinstance(error, ApprovalError) else HTTPStatus.UNPROCESSABLE_ENTITY
             return status, {"message": str(error), "violations": [asdict(v) for v in error.violations]}
 

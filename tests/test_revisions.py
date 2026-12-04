@@ -4,13 +4,14 @@ from datetime import date, timedelta
 from http.client import HTTPConnection
 from threading import Thread
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from fia.data import TRANSFER_BUFFER_MINUTES
 from fia.llm.parley import ParleySettings
 from fia.live.intake import RoutePlace, TripRequest, select_dates
-from fia.live.planner import enrich_visits, make_plan, result_payload
+from fia.live.planner import enrich_visits, make_plan, rental_change_facts, result_payload
 from fia.live.research import Destination, Listing, MetroLine, Research, RouteTimes, Source, distance_km
-from fia.live.revisions import RouteRevision, apply_revision
+from fia.live.revisions import DayRevision, RouteRevision, apply_revision
 from fia.live.transport import choose_journeys
 from fia.live.visits import Evidence, _choose_duration, _search_results, _values
 from fia.web import DemoHandler, DemoServer
@@ -88,6 +89,30 @@ class TravelAndVisitTests(unittest.TestCase):
 
 
 class RevisionTests(unittest.TestCase):
+    def test_guadalajara_friday_driving_moves_pickup_and_rechecks_cap(self) -> None:
+        today = date.today()
+        friday = today + timedelta(days=(4 - today.weekday()) % 7 + 28)
+        saturday = friday + timedelta(days=1)
+        request = TripRequest("Guadalajara", local_only=True, activity_days=2, arrival_date=friday,
+                              nature_day=True, rental_car=True, rental_total_usd=80)
+        research = city_research("Guadalajara", "Mexico", "MX")
+        research = Research(research.destination, (*research.places,
+            Listing("second-reserve", "Second reserve", "nature", (4.85, -74.0), (SOURCE,), outdoor=True, hours="Daily 09:00-18:00")),
+            (), None, (), None, None, (SOURCE,), ())
+        with (patch("fia.live.planner.route_matrix", side_effect=mock_routes),
+              patch("fia.live.planner.research_visits", return_value={})):
+            before = make_plan(request, select_dates(request, today), research, SETTINGS.model)
+            revised = apply_revision(before, DayRevision(friday, "nature", "rental", None), SETTINGS, today)
+        old, new = before.offers[0], revised.offers[0]
+        friday_result = next(day for day in result_payload(revised)["days"] if day["date"] == friday.isoformat())
+        self.assertEqual(old["pickup"], saturday.isoformat())
+        self.assertEqual(new["pickup"], friday.isoformat())
+        self.assertEqual(new["return"], saturday.isoformat())
+        self.assertEqual(new["ready_by"], friday_result["legs"][0]["start"])
+        self.assertIn(f"pickup {friday} before {new['ready_by']}", parse_qs(urlsplit(new["url"]).query)["q"][0])
+        self.assertIn("Recheck the $80 rental cap for the revised dates.", rental_change_facts(before, revised))
+        self.assertEqual(before.days[1], revised.days[1])
+
     def test_nature_day_revision_requires_approval_and_keeps_other_day(self) -> None:
         today = date.today()
         request = TripRequest("Test City", local_only=True, activity_days=2, arrival_date=today + timedelta(days=12))

@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 from fia.llm.parley import ParleySettings, chat_completion
+from fia.live.progress import checkpoint, submit
 from fia.live.research import Destination, Listing, Source, _WIKIVOYAGE, _clean, _fetch, _get, guide_source, normalized, public_url
 
 
@@ -113,6 +114,7 @@ class _PublicConnection(HTTPSConnection):
 
 
 def _get_public_page(url: str) -> tuple[str, str | None]:
+    checkpoint()
     parsed = urlsplit(url)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.port not in (None, 443):
         return "", None
@@ -222,7 +224,8 @@ def research_visits(items: dict[tuple[str, str], tuple[Destination, Listing]], s
     if not items:
         return {}
     with ThreadPoolExecutor(max_workers=5) as pool:
-        results = dict(zip(items, pool.map(lambda item: _evidence(*item), items.values()), strict=True))
+        pending = {key: submit(pool, _evidence, *item) for key, item in items.items()}
+        results = {key: task.result() for key, task in pending.items()}
     places = {key: replace(item, tour_source=results[key][1] or item.tour_source) for key, (_, item) in items.items()}
     found = [(key, excerpts) for key, (excerpts, _) in results.items() if excerpts]
     if not found:

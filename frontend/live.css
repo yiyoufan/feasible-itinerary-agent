@@ -47,3 +47,20 @@
   .live-stop, .live-repair form, .live-revision form { grid-template-columns: minmax(0, 1fr); }
   .live-card-header .hint { text-align: left; }
 }
+
+.brief-guide {
+  display: grid;
+  gap: .35rem;
+  padding: .75rem .85rem;
+  border-radius: .65rem;
+  background: var(--soft);
+  font-size: .86rem;
+}
+
+.brief-guide p, .brief-guide strong { color: var(--ink); }
+.brief-guide ul { display: grid; gap: .22rem; padding-left: 1.2rem; color: var(--muted); }
+.revision-guide { display: grid; gap: .35rem; }
+.live-progress { display: grid; gap: .75rem; margin-bottom: 1rem; }
+.live-progress-header { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; justify-content: space-between; }
+.live-progress-header p { color: var(--ink); font-weight: 650; }
+.live-progress progress { width: 100%; height: .65rem; accent-color: var(--accent); }

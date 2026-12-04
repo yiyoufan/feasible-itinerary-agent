@@ -11,11 +11,12 @@ from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from threading import Lock
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from fia.contracts import RequestError
 from fia.live.intake import TripRequest
+from fia.live.progress import checkpoint, submit
 
 
 _AGENT = "FeasibleItineraryAgent/0.2 (https://github.com/yiyoufan/feasible-itinerary-agent)"
@@ -108,6 +109,9 @@ class Research:
 def public_url(value: object) -> str | None:
     if not isinstance(value, str) or len(value) > 2_000:
         return None
+    decoded = unquote(value)
+    if "{{" in decoded or "}}" in decoded:
+        return None
     try:
         url = urlsplit(value.strip())
         if url.scheme in {"https", "http"} and url.hostname and url.username is None:
@@ -125,6 +129,7 @@ def _transient(error: Exception) -> bool:
 
 
 def _fetch(url: str, timeout: float) -> bytes:
+    checkpoint()
     request = Request(url, headers={"User-Agent": _AGENT, "Accept": "application/json"})
     with urlopen(request, timeout=timeout) as response:
         raw = response.read(3_000_001)
@@ -560,7 +565,7 @@ def _corroborate(city: Destination, venues: list[Listing], request: TripRequest)
         if checked:
             updates[candidate.id] = checked
     confirmed = [updates.get(p.id, p) for p in venues]
-    known = {normalized(p.name) for p in venues if p.category in {"attraction", "nature"}}
+    known = {normalized(p.name) for p in venues if p.category in {"attraction", "nature", "dining"}}
     for name in [value for value in request.must_do if normalized(value) not in known][:4]:
         candidate = Listing("lookup:" + normalized(name), name, "attraction", None, ())
         try:
@@ -703,11 +708,11 @@ def research_trip(request: TripRequest, start: date, end: date, today: date) -> 
     gaps = []
     sources = [city.source]
     with ThreadPoolExecutor(max_workers=5) as pool:
-        guide_future = pool.submit(_guides, city, request.must_do)
-        map_future = pool.submit(_map_places_with_fallback, city, request.nature_day, gaps)
-        wiki_future = pool.submit(_nearby_articles, city)
-        weather_future = pool.submit(_history, city, start.month, today)
-        forecast_future = pool.submit(weather_forecast, city, start, end) if today <= start <= end <= today + timedelta(days=15) else None
+        guide_future = submit(pool, _guides, city, request.must_do)
+        map_future = submit(pool, _map_places_with_fallback, city, request.nature_day, gaps)
+        wiki_future = submit(pool, _nearby_articles, city)
+        weather_future = submit(pool, _history, city, start.month, today)
+        forecast_future = submit(pool, weather_forecast, city, start, end) if today <= start <= end <= today + timedelta(days=15) else None
         rows = []
         for label, future in (("Wikivoyage", guide_future), ("OpenStreetMap place search", map_future), ("Wikipedia location check", wiki_future)):
             try:

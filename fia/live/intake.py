@@ -32,6 +32,10 @@ _ACTIVITY_LENGTH = re.compile(r"^\s*(?:of|for)\s+(?:sightseeing|activities)\b", 
 _LOCAL_REQUEST = re.compile(r"\b(?:already\s+(?:in|at)|live\s+in|local(?:[- ]only| itinerary)|"
                             r"destination[- ]only|no\s+flights?|skip\s+(?:the\s+)?flights?|activities\s+only)\b", re.I)
 _MONTH_NUMBERS = {name[:3].casefold(): number for number, name in enumerate(calendar.month_name) if name}
+_OCCUPANCY = re.compile(
+    rf"\b(?P<count>[0-9]+|{'|'.join(_NUMBER_WORDS)})[\s-]+"
+    r"(?P<unit>adults?|(?:hotel\s+|guest\s+|double\s+|single\s+)?rooms?)\b", re.I,
+)
 
 
 class TripClarification(RequestError):
@@ -74,6 +78,8 @@ class TripRequest:
     return_to_first_city: bool = False
     intercity_mode: str | None = None
     requested_activity_days: int | None = None
+    hotel_adults: int = 1
+    hotel_rooms: int = 1
 
 
 @dataclass(frozen=True)
@@ -239,6 +245,13 @@ def decode_brief(value: object, text: str, today: date | None = None) -> TripReq
     if days is not None and days < 1:
         raise RequestError("Choose dates with at least one full activity day, allowing for any travel days.")
     must_do = tuple(item for item in _list(value.get("must_do"), 8) if _name_key(item) in _name_key(text))
+    occupancy = {}
+    for match in _OCCUPANCY.finditer(text):
+        count = match["count"].lower()
+        unit = "adults" if match["unit"].lower().startswith("adult") else "rooms"
+        occupancy[unit] = int(count) if count.isdigit() else _NUMBER_WORDS[count]
+    if any(count < 1 for count in occupancy.values()):
+        raise RequestError("Specify at least one adult and one room for a hotel search.")
     intercity_mode = _string(value.get("intercity_mode"), 10)
     return TripRequest(
         city=primary.name,
@@ -267,6 +280,8 @@ def decode_brief(value: object, text: str, today: date | None = None) -> TripReq
         return_to_first_city=value.get("return_to_first_city") is True,
         intercity_mode=intercity_mode if intercity_mode in {"flight", "bus", "train", "drive"} else None,
         requested_activity_days=requested_activity_days,
+        hotel_adults=occupancy.get("adults", 1),
+        hotel_rooms=occupancy.get("rooms", 1),
     )
 
 
