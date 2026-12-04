@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from threading import Lock
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
@@ -21,7 +21,12 @@ from fia.live.intake import TripRequest
 _AGENT = "FeasibleItineraryAgent/0.2 (https://github.com/yiyoufan/feasible-itinerary-agent)"
 _WIKIVOYAGE = "https://en.wikivoyage.org/w/api.php"
 _WIKIPEDIA = "https://en.wikipedia.org/w/api.php"
-_OSM = "https://overpass.private.coffee/api/interpreter"
+# Public Overpass mirrors, tried in order. A mirror that errors or returns non-JSON is skipped.
+_OVERPASS_MIRRORS = (
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+)
 _PHOTON = "https://photon.komoot.io/"
 _GEOCODER = "https://geocoding-api.open-meteo.com/v1/search"
 _ARCHIVE = "https://archive-api.open-meteo.com/v1/archive"
@@ -31,6 +36,7 @@ _ROUTE_LOCK = Lock()
 _LAST_ROUTE = 0.0
 _PHOTON_LOCK = Lock()
 _LAST_LOOKUP = 0.0
+_RETRY_DELAYS = (0.6, 1.5)
 
 
 @dataclass(frozen=True)
@@ -93,17 +99,51 @@ def public_url(value: object) -> str | None:
     return None
 
 
-def _get(endpoint: str, params: dict, timeout: int = 12) -> tuple[dict, str]:
-    url = endpoint + "?" + urlencode(params) if params else endpoint
+def _transient(error: Exception) -> bool:
+    """Network failures, timeouts, rate limits and server errors are worth another attempt."""
+    if isinstance(error, HTTPError):
+        return error.code == 429 or error.code >= 500
+    return isinstance(error, (URLError, TimeoutError, ConnectionError))
+
+
+def _fetch(url: str, timeout: float) -> bytes:
     request = Request(url, headers={"User-Agent": _AGENT, "Accept": "application/json"})
     with urlopen(request, timeout=timeout) as response:
         raw = response.read(3_000_001)
     if len(raw) > 3_000_000:
         raise ValueError("Provider response exceeded the size limit.")
+    return raw
+
+
+def _get(endpoint: str, params: dict, timeout: float = 12, retries: int = len(_RETRY_DELAYS)) -> tuple[dict, str]:
+    url = endpoint + "?" + urlencode(params) if params else endpoint
+    for attempt in range(retries + 1):
+        try:
+            raw = _fetch(url, timeout)
+            break
+        except OSError as error:
+            if attempt == retries or not _transient(error):
+                raise
+            time.sleep(_RETRY_DELAYS[min(attempt, len(_RETRY_DELAYS) - 1)])
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("Expected a provider JSON object.")
     return data, url
+
+
+def _overpass(query: str, timeout: float) -> dict:
+    """Run a query on the first Overpass mirror that answers with JSON."""
+    failure: Exception | None = None
+    for mirror in _OVERPASS_MIRRORS:
+        try:
+            body, _ = _get(mirror, {"data": query}, timeout=timeout, retries=0)
+        except (OSError, ValueError) as error:
+            failure = error
+            continue
+        if "elements" in body:
+            return body
+        failure = ValueError(f"Overpass mirror returned no elements: {body.get('remark', '')[:120]}")
+    raise failure or ValueError("No Overpass mirror configured.")
 
 
 def _destination(request: TripRequest) -> Destination:
@@ -252,7 +292,7 @@ def _map_places(city: Destination, include_nature: bool) -> list[Listing]:
     )
     if include_nature:
         query += f'(nwr(around:48000,{center})["leisure"="nature_reserve"]["name"];nwr(around:48000,{center})["waterway"="waterfall"]["name"];);out center 80;'
-    body, _ = _get(_OSM, {"data": query}, timeout=9)
+    body = _overpass(query, timeout=9)
     result = []
     for item in body.get("elements", []):
         tags = item.get("tags", {})
@@ -361,6 +401,28 @@ def _nearby_map_type(city: Destination, category: str, tag: str) -> list[Listing
     return _photon_places(body, category, city.coordinates, 8)
 
 
+_PHOTON_FALLBACK = (
+    ("tourism:museum", "attraction", 8), ("tourism:attraction", "attraction", 8), ("tourism:viewpoint", "attraction", 8),
+    ("tourism:hotel", "hotel", 8), ("tourism:guest_house", "hotel", 8), ("railway:station", "transit", 8),
+)
+
+
+def _photon_map_places(city: Destination, include_nature: bool) -> list[Listing]:
+    """Nearby OpenStreetMap places from Photon, used when every Overpass mirror fails. Has no opening hours."""
+    tags = _PHOTON_FALLBACK + ((("leisure:nature_reserve", "nature", 48), ("waterway:waterfall", "nature", 48)) if include_nature else ())
+    result = []
+    for tag, category, radius in tags:
+        try:
+            body = _photon("reverse", {"lat": city.latitude, "lon": city.longitude, "radius": radius, "osm_tag": tag, "limit": 15})
+        except (OSError, ValueError):
+            continue
+        for place in _photon_places(body, category, city.coordinates, radius):
+            result.append(replace(place, outdoor=category == "nature" or tag == "tourism:viewpoint"))
+    if not result:
+        raise ValueError("Photon returned no nearby places.")
+    return result
+
+
 def _corroborate(city: Destination, venues: list[Listing], request: TripRequest) -> list[Listing]:
     wanted = {normalized(item) for item in request.must_do}
     candidates = [p for p in venues if p.category == "hotel" and len(p.sources) == 1]
@@ -440,12 +502,7 @@ def _history(city: Destination, month: int, today: date) -> tuple[dict, Source]:
         "end_date": f"{last_year}-{month:02d}-{calendar.monthrange(last_year, month)[1]:02d}",
         "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum",
     }
-    try:
-        body, url = _get(_ARCHIVE, params, timeout=16)
-    except OSError as error:
-        if isinstance(error, HTTPError) and 400 <= error.code < 500:
-            raise
-        body, url = _get(_ARCHIVE, params, timeout=18)
+    body, url = _get(_ARCHIVE, params, timeout=16)
     daily = body["daily"]
     rows = [
         (high, low, rain) for day, high, low, rain in zip(daily["time"], daily["temperature_2m_max"], daily["temperature_2m_min"], daily["precipitation_sum"])
@@ -475,13 +532,22 @@ def weather_forecast(city: Destination, start: date, end: date) -> tuple[dict, S
     }, Source("Open-Meteo hourly forecast", url)
 
 
+def _map_places_with_fallback(city: Destination, include_nature: bool, gaps: list[str]) -> list[Listing]:
+    try:
+        return _map_places(city, include_nature)
+    except (OSError, ValueError, KeyError, TypeError):
+        places = _photon_map_places(city, include_nature)
+        gaps.append("Overpass was unavailable, so OpenStreetMap places came from Photon without opening hours.")
+        return places
+
+
 def research_trip(request: TripRequest, start: date, end: date, today: date) -> Research:
     city = _destination(request)
     gaps = []
     sources = [city.source]
     with ThreadPoolExecutor(max_workers=5) as pool:
         guide_future = pool.submit(_guides, city)
-        map_future = pool.submit(_map_places, city, request.nature_day)
+        map_future = pool.submit(_map_places_with_fallback, city, request.nature_day, gaps)
         wiki_future = pool.submit(_nearby_articles, city)
         weather_future = pool.submit(_history, city, start.month, today)
         forecast_future = pool.submit(weather_forecast, city, start, end) if today <= start <= end <= today + timedelta(days=15) else None
