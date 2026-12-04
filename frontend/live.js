@@ -95,7 +95,11 @@ function dayCard(day) {
   }
   if (blocks.length) panel.append(visits);
   if (day.warnings.length) panel.append(warnings(day.warnings));
-  if (day.route_source) panel.append(links([day.route_source]));
+  if (day.routing_source) {
+    const evidence = el("details", "live-routing-data");
+    evidence.append(el("summary", "hint", "Routing data for all stops"), links([day.routing_source]));
+    panel.append(evidence);
+  }
   if (day.evening) panel.append(dinnerOptions(day.evening));
   return panel;
 }
@@ -107,7 +111,9 @@ function journeyRow(leg) {
   const content = el("div");
   content.append(el("p", "", summary), el("p", "hint", `${leg.from} → ${leg.to}`));
   if (leg.detail) content.append(el("p", "hint", leg.detail));
-  content.append(links([...leg.options, leg.source].filter(Boolean)));
+  const directions = links([leg.route, ...leg.options]);
+  directions.firstElementChild?.setAttribute("aria-label", `${leg.route.label} from ${leg.from} to ${leg.to}`);
+  content.append(directions);
   row.append(el("time", "stop-time", `${leg.start}–${leg.end}`), content);
   return row;
 }
@@ -127,9 +133,13 @@ function dinnerOptions(evening) {
   return panel;
 }
 
-function hotelsCard(stay) {
+function hotelsCard(stay, occupancy) {
   const panel = card(`Stays in ${stay.destination}`, `${stay.nights} ${stay.nights === 1 ? "night" : "nights"}`);
   if (stay.checkin) panel.append(el("p", "hint", `${dateText(stay.checkin)} to ${dateText(stay.checkout)} · Based at ${stay.base}`));
+  if (stay.hotels.length) {
+    const {adults, rooms} = occupancy;
+    panel.append(el("p", "hint", `Hotel search for ${adults} ${adults === 1 ? "adult" : "adults"} · ${rooms} ${rooms === 1 ? "room" : "rooms"}`));
+  }
   const list = el("ul", "live-rows");
   for (const hotel of stay.hotels) {
     const row = el("li");
@@ -276,6 +286,7 @@ function render() {
   byId("load-example").textContent = followUp ? "Start a new trip" : "Try Guadalajara";
   brief.placeholder = followUp ? (originQuestion ? "Boston, BOS, or a local itinerary only" : "Bogotá, Colombia") : briefPlaceholder;
   const draft = state.draft;
+  const previous = state.previous_result_only;
   const trip = draft?.trip ?? state.approved;
   results.replaceChildren();
   results.hidden = !trip;
@@ -284,7 +295,7 @@ function render() {
   const heading = el("div", "trip-head");
   const title = el("div");
   const name = el("h2", "", `${trip.destination}, ${trip.country}`);
-  name.append(el("span", draft ? "status pending" : "status", draft ? "Draft" : "Saved"));
+  name.append(el("span", draft || previous ? "status pending" : "status", previous ? "Previous result" : draft ? "Draft" : "Saved"));
   const dateLabel = trip.flexible_dates ? "Proposed dates · " : "";
   const duration = `${trip.trip_days} calendar ${trip.trip_days === 1 ? "day" : "days"} · ${trip.days.length} full activity ${trip.days.length === 1 ? "day" : "days"}`;
   const dates = displayWindow.formatRange(dateValue(trip.arrival), dateValue(trip.departure));
@@ -292,14 +303,14 @@ function render() {
   if (stays.length === 1) title.append(el("p", "hint", `${trip.origin ? `From ${trip.origin} · ` : ""}Based at ${trip.base}`));
   heading.append(title);
   const actions = el("div", "live-links");
-  if (state.can_compare) {
+  if (state.can_compare && !previous) {
     const compare = el("button", "button button-secondary", "Compare versions");
     compare.type = "button";
     compare.dataset.liveAction = "";
     compare.addEventListener("click", () => send("/api/plan", {message: "What changed?"}, "Comparing itinerary versions…"));
     actions.append(compare);
   }
-  if (draft) {
+  if (draft && !previous) {
     const label = draft.kind === "revision" ? "Approve revision" : trip.changes.length ? "Approve repair" : "Save itinerary";
     const approve = el("button", "button button-primary", label);
     approve.type = "button";
@@ -309,7 +320,25 @@ function render() {
   }
   if (actions.childElementCount) heading.append(actions);
   results.append(heading);
-  results.append(revisionForm(trip));
+  if (previous) {
+    const note = card("Itinerary from your previous request");
+    note.classList.add("live-issues");
+    note.append(el("p", "", "Your latest request has no new itinerary. You can start another search or return to this earlier itinerary."));
+    const resume = el("button", "button button-secondary", "Return to previous itinerary");
+    resume.type = "button";
+    resume.dataset.liveAction = "";
+    resume.addEventListener("click", () => send("/api/resume", {version_id: state.version_id}, "Returning to the previous itinerary…"));
+    note.append(resume);
+    results.append(note);
+  } else {
+    results.append(revisionForm(trip));
+  }
+  if (trip.unplanned_requested_stops.length) {
+    const panel = card("Requested stops not scheduled");
+    panel.classList.add("live-issues");
+    panel.append(warnings(trip.unplanned_requested_stops.map(({name, reason}) => `${name} — ${reason}`)));
+    results.append(panel);
+  }
   if (trip.warnings.length) {
     const panel = card("Checks still needed");
     panel.classList.add("live-issues");
@@ -331,7 +360,7 @@ function render() {
   const calendar = [...trip.days, ...trip.transfers].sort((a, b) => (a.date ?? a.day).localeCompare(b.date ?? b.day));
   for (const item of calendar) plan.append(item.date ? dayCard(item) : transferCard(item));
   const research = el("aside", "live-stack");
-  for (const stay of stays) research.append(hotelsCard(stay), weatherCard(stay));
+  for (const stay of stays) research.append(hotelsCard(stay, trip.hotel_occupancy), weatherCard(stay));
   research.append(budgetCard(trip));
   const sources = card("Research details", trip.model);
   sources.append(el("p", "hint", `Checked ${new Date(trip.checked_at).toLocaleString()}. Times are local to each destination.`), links(trip.sources));
@@ -341,7 +370,7 @@ function render() {
   research.append(sources);
   grid.append(plan, research);
   results.append(grid);
-  if (state.approved?.days.some((day) => !day.excursion)) results.append(repairForm(state.approved));
+  if (!previous && state.approved?.days.some((day) => !day.excursion)) results.append(repairForm(state.approved));
 }
 
 function setBusy(value) {
