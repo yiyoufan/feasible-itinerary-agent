@@ -19,7 +19,7 @@ from fia.llm import TextParser
 from fia.llm.outputs import ChangeReview, change_review
 from fia.llm.parley import ParleyParser, ParleySettings
 from fia.live.intake import TripClarification, decode_brief, trip_completion
-from fia.live.planner import LiveTrip, compare_trips, plan_live, repair_live, result_payload
+from fia.live.planner import LiveTrip, compare_trips, plan_live, rental_change_facts, repair_live, result_payload
 from fia.live.revisions import apply_revision, read_revision
 from fia.pipeline import ItineraryPipeline
 
@@ -128,6 +128,8 @@ class WebSession:
             "version_id": self.version_id(),
             "follow_up": self.follow_up,
             "previous_result_only": self.previous_result_only,
+            "rental_changes": rental_change_facts(draft.baseline, draft.trip)
+            if draft and draft.baseline and draft.kind in {"repair", "revision"} else [],
             "can_compare": bool(draft.baseline if draft else self.previous_live),
         }
 

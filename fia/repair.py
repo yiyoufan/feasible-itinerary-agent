@@ -23,7 +23,7 @@ def shift_today(plan: Plan, data: TripData, event: DelayEvent) -> tuple[Plan, Re
     context = RepairContext(plan, clock, location_id, ready_at + event.minutes)
 
     first = min(remaining, key=lambda stop: stop.start)
-    earliest = context.departure + data.transfer_time(context.location_id, first.place_id)
+    earliest = data.earliest_arrival(clock.day, context.departure, data.transfer_time(context.location_id, first.place_id))
     shift = max(event.minutes, earliest - first.start)
     shifted = Plan(tuple(
         replace(stop, start=stop.start + shift, end=stop.end + shift)

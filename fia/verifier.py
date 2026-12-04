@@ -38,6 +38,8 @@ def verify_itinerary(
             violations.append(Violation("VISIT_DURATION", place_id, f"{place.name} needs {place.duration} minutes."))
         if not any(window.contains(stop.start, stop.end) for window in place.hours.get(stop.day, ())):
             violations.append(Violation("OUTSIDE_HOURS", place_id, f"The visit to {place.name} falls outside its opening hours."))
+        if any(pause.overlaps(stop.start, stop.end) for pause in data.breaks.get(stop.day, ())):
+            violations.append(Violation("LUNCH_CONFLICT", place_id, f"The visit to {place.name} overlaps the lunch break."))
         if place.outdoor and any(window.overlaps(stop.start, stop.end) for window in data.rain[stop.day]):
             violations.append(Violation("RAIN_CONFLICT", place_id, f"The visit to {place.name} overlaps a rainy period."))
         if repair is None and place.pinned != stop.pinned:
@@ -58,19 +60,20 @@ def verify_itinerary(
 
 
 def _transfer_violations(stops: list[Stop], data: TripData) -> list[Violation]:
-    bounds = data.days[stops[0].day]
+    day = stops[0].day
+    bounds = data.days[day]
     previous_id, previous_end = data.origin_id, bounds.start
     violations = []
     for stop in stops:
         required = data.transfer_time(previous_id, stop.place_id)
-        if stop.start - previous_end < required:
+        if data.earliest_arrival(day, previous_end, required) > stop.start:
             name = data.places[stop.place_id].name
             violations.append(Violation(
                 "TRANSFER_TOO_SHORT", stop.place_id, f"Allow {required} minutes to get to {name}, including the buffer."
             ))
         previous_id, previous_end = stop.place_id, stop.end
 
-    if bounds.end - previous_end < data.transfer_time(previous_id, data.destination_id):
+    if data.earliest_arrival(day, previous_end, data.transfer_time(previous_id, data.destination_id)) > bounds.end:
         violations.append(Violation("RETURN_TOO_LATE", previous_id, "The final transfer runs past the end of the day."))
     return violations
 
@@ -108,7 +111,7 @@ def _repair_violations(
 
     upcoming = next((stop for stop in today if stop.start > repair.clock.minute), None)
     if upcoming is not None:
-        earliest = repair.departure + data.transfer_time(repair.location_id, upcoming.place_id)
+        earliest = data.earliest_arrival(repair.clock.day, repair.departure, data.transfer_time(repair.location_id, upcoming.place_id))
         if upcoming.start < earliest:
             name = data.places[upcoming.place_id].name
             available = clock_time(earliest) if earliest < 24 * 60 else "after midnight"
